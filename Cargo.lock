@@ -81,6 +81,7 @@ dependencies = [
 name = "apfs-core"
 version = "0.1.0"
 dependencies = [
+ "caseless",
  "flate2",
  "lzfse_rust",
  "sha2",
@@ -108,6 +109,15 @@ name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
+
+[[package]]
+name = "caseless"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b6fd507454086c8edfd769ca6ada439193cdb209c7681712ef6275cccbfe5d8"
+dependencies = [
+ "unicode-normalization",
+]
 
 [[package]]
 name = "cfg-if"

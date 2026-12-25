@@ -29,6 +29,8 @@ jobs:
     needs: macos
     runs-on: windows-latest
     steps:
+      # Files copied below must be the same as on macOS.
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
@@ -68,3 +70,38 @@ jobs:
           for ($i = 0; $i -lt 20 -and (Test-Path X:\); $i++) { Start-Sleep -Milliseconds 500 }
           Test-Mount "\\.\PhysicalDrive$number"
           Dismount-DiskImage "$dir\test.vhd" | Out-Null
+      - name: Write to an image
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dir = (Get-ChildItem images -Directory -Filter 'false-*' | Select-Object -First 1).FullName
+          Copy-Item "$dir\test.dmg" written.dmg
+          target\release\apfs.exe put written.dmg crates /from-windows
+          target\release\apfs.exe rm written.dmg /many -r
+          target\release\apfs.exe mv written.dmg /big.bin /docs/moved.bin
+          target\release\apfs.exe ls written.dmg /
+      - uses: actions/upload-artifact@v4
+        with:
+          name: written
+          path: written.dmg
+          retention-days: 1
+
+  check-written:
+    needs: windows
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: written
+      - name: Check what Windows wrote
+        run: |
+          mkdir mnt
+          part=$(hdiutil attach written.dmg -readonly -nomount | awk '/Apple_APFS/ {print $1; exit}')
+          /sbin/fsck_apfs -n -W "$part"
+          hdiutil detach "$part"
+          hdiutil attach written.dmg -readonly -nobrowse -mountpoint mnt
+          diff -r crates mnt/from-windows
+          test ! -e mnt/many
+          test "$(stat -f %z mnt/docs/moved.bin)" = 41943040

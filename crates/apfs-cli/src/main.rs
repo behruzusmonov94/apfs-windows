@@ -1,3 +1,4 @@
+mod change;
 mod copy;
 #[cfg(windows)]
 mod mount;
@@ -9,11 +10,11 @@ use std::{
     sync::Arc,
 };
 
-use apfs_core::{find_containers, Volume};
+use apfs_core::{find_containers, Container, Volume};
 use clap::{Args, Parser, Subcommand};
-use vfs_core::{Error, FileDevice, FileKind, FileSystem, Result};
+use vfs_core::{BlockDevice, Error, FileDevice, FileKind, FileSystem, Result};
 
-/// Browse and copy files from APFS disks and images (read-only).
+/// Browse and copy files from APFS disks and images, and change files in images.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -56,6 +57,35 @@ enum Command {
         source: Source,
         path: String,
         dest: PathBuf,
+    },
+    /// Copy a local file or directory tree into an image, as PATH (experimental)
+    Put {
+        #[command(flatten)]
+        source: Source,
+        from: PathBuf,
+        path: String,
+    },
+    /// Create a directory in an image (experimental)
+    Mkdir {
+        #[command(flatten)]
+        source: Source,
+        path: String,
+    },
+    /// Delete a file or directory in an image (experimental)
+    Rm {
+        #[command(flatten)]
+        source: Source,
+        path: String,
+        /// Delete a directory with everything in it
+        #[arg(short)]
+        recursive: bool,
+    },
+    /// Rename or move a file or directory within an image (experimental)
+    Mv {
+        #[command(flatten)]
+        source: Source,
+        path: String,
+        new_path: String,
     },
     /// Find connected disks that contain APFS volumes (run as Administrator)
     #[cfg(windows)]
@@ -150,6 +180,18 @@ fn run(command: Command) -> Result<bool> {
             out.flush()?;
             return Ok(report.errors.is_empty());
         }
+        Command::Put { source, from, path } => {
+            let report = change::put(&source, &from, &path)?;
+            for e in &report.errors {
+                eprintln!("apfs: {e}");
+            }
+            writeln!(out, "{} files, {} MiB copied, {} errors", report.files, report.bytes >> 20, report.errors.len())?;
+            out.flush()?;
+            return Ok(report.errors.is_empty());
+        }
+        Command::Mkdir { source, path } => change::mkdir(&source, &path)?,
+        Command::Rm { source, path, recursive } => change::rm(&source, &path, recursive)?,
+        Command::Mv { source, path, new_path } => change::mv(&source, &path, &new_path)?,
         #[cfg(windows)]
         Command::Disks => mount::disks(&mut out)?,
         #[cfg(windows)]
@@ -160,8 +202,14 @@ fn run(command: Command) -> Result<bool> {
 }
 
 fn open_volume(source: &Source) -> Result<Volume> {
+    let (container, volume) = choose(source, Arc::new(FileDevice::open(&source.disk)?))?;
+    container.open_volume(volume)
+}
+
+/// Finds the volume the user asked for: its container and its index in there.
+fn choose(source: &Source, dev: Arc<dyn BlockDevice>) -> Result<(Arc<Container>, usize)> {
     let mut all = Vec::new();
-    for container in find_containers(Arc::new(FileDevice::open(&source.disk)?))? {
+    for container in find_containers(dev)? {
         let container = Arc::new(container);
         for info in container.volumes()? {
             all.push((container.clone(), info));
@@ -181,5 +229,6 @@ fn open_volume(source: &Source) -> Result<Volume> {
             )))
         }
     };
-    all[chosen].0.open_volume(all[chosen].1.index)
+    let (container, info) = all.swap_remove(chosen);
+    Ok((container, info.index))
 }

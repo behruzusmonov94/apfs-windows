@@ -5,7 +5,8 @@ APFS on a Mac and use it on Windows like any other drive.
 
 **Status: early.** Reading works from the command line. Opening a disk as a
 Windows drive is implemented but has not been tried on real hardware yet.
-Writing is not implemented: disks are only ever opened read-only.
+Writing is experimental and works only on disk images: real disks are only ever
+opened read-only.
 
 ## Opening an SSD as a Windows drive
 
@@ -39,6 +40,15 @@ apfs disks                     # Windows: find APFS disks
 apfs mount DISK [DRIVE]        # Windows: open as a read-only drive
 ```
 
+These change an image and refuse real disks. Keep a copy of the image:
+
+```
+apfs put   IMAGE FROM PATH     # copy a local file or tree into the image
+apfs mkdir IMAGE PATH
+apfs mv    IMAGE PATH NEW_PATH
+apfs rm    IMAGE PATH [-r]
+```
+
 `DISK` is an image or a raw device: `\\.\PhysicalDrive1` on Windows (run as
 Administrator; `Get-Disk` in PowerShell shows the number) or `/dev/rdiskN` on
 macOS (with `sudo`). If a disk has several volumes, choose one with
@@ -53,11 +63,25 @@ macOS (with `sudo`). If a disk has several volumes, choose one with
 | Compressed files (zlib, LZVN, LZFSE) | yes |
 | Encrypted (FileVault) volumes | planned |
 | Read-only drive on Windows (WinFsp) | implemented, not yet tried on real hardware |
-| Writing | planned |
+| Writing to image files from the command line | experimental |
+| Writing to real disks, writable Windows drive | planned |
 | Snapshots, sealed system volumes, Fusion Drives | no |
 
 Internal disks of Macs with a T2 or Apple silicon chip cannot be read on another
 computer: their keys never leave the chip.
+
+## How writing works
+
+As on macOS, changes never overwrite data in use. Everything new goes to free
+blocks, and a single superblock write at the end makes it take effect, so an
+interrupted write should leave either the old state or the new one. Long copies
+are committed in several such steps.
+
+Refused, with nothing changed: volumes that are encrypted, sealed or have
+snapshots (Time Machine makes those), containers too large for the simple space
+manager layout (tested up to 4 TB), changing compressed files in place, deleting
+or renaming files with several hard links, and, on case-insensitive volumes,
+names with letters newer than the Unicode tables used here.
 
 ## Layout
 
@@ -76,8 +100,11 @@ cargo build --release
 
 On macOS the tests build real APFS images and compare every file with what macOS
 reads. They also feed the driver thousands of damaged images to check that it
-never panics. CI then mounts the same images on Windows, both as files and as an
-attached disk, and compares every file again.
+never panics. Writing is tested by random changes, simulated power cuts and by
+taking turns with macOS on the same volume, with Apple's `fsck_apfs` checking the
+result each time. CI then mounts the same images on Windows, both as files and as an
+attached disk, compares every file again, writes to an image on Windows and
+checks that image on macOS.
 
 The driver is written from Apple's published *Apple File System Reference*.
 Please do not copy code from GPL projects such as `apfs-fuse` or `linux-apfs-rw`.

@@ -1,5 +1,6 @@
 //! File name comparison and the directory hash.
 
+use caseless::Caseless;
 use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Copy)]
@@ -9,14 +10,23 @@ pub struct NameRules {
 
 impl NameRules {
     fn normalize(self, name: &str) -> impl Iterator<Item = char> + '_ {
-        name.nfd().flat_map(move |c| {
-            let (lower, same) = if self.fold_case { (Some(c.to_lowercase()), None) } else { (None, Some(c)) };
-            lower.into_iter().flatten().chain(same)
-        })
+        // Exactly one of the two halves yields characters.
+        let (folded, plain) = if self.fold_case { (name, "") } else { ("", name) };
+        folded.nfd().default_case_fold().chain(plain.nfd())
     }
 
     pub fn equal(self, a: &str, b: &str) -> bool {
         a == b || self.normalize(a).eq(self.normalize(b))
+    }
+
+    /// Whether our case tables cover the name. The standard library's are newer,
+    /// so letters that only it knows how to fold would be hashed wrongly.
+    pub fn can_hash(self, name: &str) -> bool {
+        !self.fold_case
+            || name.nfd().all(|c| {
+                let known = std::iter::once(c).default_case_fold().ne(std::iter::once(c));
+                known || c.to_lowercase().eq(std::iter::once(c))
+            })
     }
 
     /// The 22-bit hash that orders entries within a directory.

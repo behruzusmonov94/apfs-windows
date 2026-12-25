@@ -304,3 +304,19 @@ fn data_stream_size(inode: &[u8]) -> Result<u64> {
     }
     Ok(0)
 }
+
+impl Volume {
+    /// Directory entries whose stored hash differs from ours. For tests only.
+    #[doc(hidden)]
+    pub fn hash_mismatches(&self, dir: FileId) -> Result<Vec<String>> {
+        let mut bad = Vec::new();
+        self.records(dir, TYPE_DIR_REC, &|_| Ordering::Equal, &mut |k, _| {
+            let name = self.entry_name(k)?;
+            if u32_at(k, 8)? >> 10 != self.rules.hash(&name) {
+                bad.push(name);
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(bad)
+    }
+}

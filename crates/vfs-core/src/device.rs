@@ -7,6 +7,14 @@ pub trait BlockDevice: Send + Sync {
     fn size(&self) -> u64;
     /// Fills all of `buf` or fails.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()>;
+    /// Writes all of `buf` or fails. Devices are read-only unless they override this.
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> Result<()> {
+        Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem).into())
+    }
+    /// Returns once everything written so far is on stable storage.
+    fn flush(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// A disk image, or a raw device such as `\\.\PhysicalDrive1` or `/dev/rdisk4`.
@@ -21,7 +29,7 @@ pub struct FileDevice {
 const RAW_ALIGN: u64 = 4096;
 
 impl FileDevice {
-    /// Opens read-only; nothing in this type can modify the disk.
+    /// Opens read-only.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let file = File::open(path)?;
@@ -32,6 +40,20 @@ impl FileDevice {
             let size = file.metadata()?.len();
             Ok(Self { file, size, align: 1 })
         }
+    }
+
+    /// Opens a disk image for writing and locks it against other writers.
+    ///
+    /// Real disks are refused: writing is still experimental.
+    pub fn open_image_for_writing(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if is_raw_device(path, &File::open(path)?)? {
+            return Err(crate::Error::unsupported("writing to real disks; only image files can be modified for now"));
+        }
+        let file = File::options().read(true).write(true).open(path)?;
+        file.try_lock().map_err(|_| crate::Error::unsupported("the image is in use by another program"))?;
+        let size = file.metadata()?.len();
+        Ok(Self { file, size, align: 1 })
     }
 
     fn check_range(&self, len: usize, offset: u64) -> Result<()> {
@@ -62,6 +84,16 @@ impl BlockDevice for FileDevice {
         buf.copy_from_slice(&bounce[skip..skip + buf.len()]);
         Ok(())
     }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+        self.check_range(buf.len(), offset)?;
+        // Files opened by `open` are read-only, so this fails for raw devices.
+        Ok(write_all_at(&self.file, buf, offset)?)
+    }
+
+    fn flush(&self) -> Result<()> {
+        Ok(self.file.sync_all()?)
+    }
 }
 
 /// A byte range of another device, e.g. one partition.
@@ -91,6 +123,17 @@ impl BlockDevice for Slice {
             _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "read past end of partition").into()),
         }
     }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+        match offset.checked_add(buf.len() as u64) {
+            Some(end) if end <= self.len => self.inner.write_at(buf, self.start + offset),
+            _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "write past end of partition").into()),
+        }
+    }
+
+    fn flush(&self) -> Result<()> {
+        self.inner.flush()
+    }
 }
 
 #[cfg(unix)]
@@ -106,6 +149,28 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => {
                 buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_write(buf, offset) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                buf = &buf[n..];
                 offset += n as u64;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}

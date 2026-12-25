@@ -40,13 +40,15 @@ pub fn find_containers(dev: Arc<dyn BlockDevice>) -> Result<Vec<Container>> {
 }
 
 pub struct Container {
-    dev: Arc<dyn BlockDevice>,
+    pub(crate) dev: Arc<dyn BlockDevice>,
     cache: BlockCache,
     block_size: u32,
     block_count: u64,
-    xid: u64,
-    omap_root: u64,
-    volume_oids: Vec<u64>,
+    pub(crate) xid: u64,
+    pub(crate) omap_root: u64,
+    pub(crate) volume_oids: Vec<u64>,
+    /// The newest superblock, as read from disk.
+    pub(crate) superblock: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,12 +94,14 @@ impl Container {
             block_count: u64_at(&sb, 40)?,
             xid: u64_at(&sb, 16)?,
             omap_root: 0,
+            superblock: Vec::new(),
             volume_oids: (0..volumes)
                 .map(|i| u64_at(&sb, 184 + i * 8))
                 .filter(|oid| !matches!(oid, Ok(0)))
                 .collect::<Result<_>>()?,
         };
         container.omap_root = container.omap_tree(u64_at(&sb, 160)?)?;
+        container.superblock = sb;
         Ok(container)
     }
 
@@ -113,7 +117,11 @@ impl Container {
         (0..self.volume_oids.len()).map(|i| self.volume_info(i)).collect()
     }
 
-    fn volume_info(&self, index: usize) -> Result<VolumeInfo> {
+    pub(crate) fn block_count(&self) -> u64 {
+        self.block_count
+    }
+
+    pub(crate) fn volume_info(&self, index: usize) -> Result<VolumeInfo> {
         let oid = *self.volume_oids.get(index).ok_or(Error::NotFound)?;
         let sb = self.object(self.omap_lookup(self.omap_root, oid, self.xid)?)?;
         if slice(&sb, 32, 4)? != b"APSB" {
@@ -167,7 +175,7 @@ impl Container {
     }
 
     /// Block of the tree root belonging to the object map at block `omap`.
-    fn omap_tree(&self, omap: u64) -> Result<u64> {
+    pub(crate) fn omap_tree(&self, omap: u64) -> Result<u64> {
         u64_at(&self.object(omap)?, 48)
     }
 
@@ -230,7 +238,7 @@ pub fn fletcher64(data: &[u8]) -> u64 {
     hi << 32 | lo
 }
 
-fn checksum_ok(block: &[u8]) -> bool {
+pub(crate) fn checksum_ok(block: &[u8]) -> bool {
     let stored = u64::from_le_bytes(block[..8].try_into().unwrap());
     stored != 0 && stored == fletcher64(&block[8..])
 }

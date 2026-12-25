@@ -14,7 +14,7 @@ use std::{
 
 use vfs_core::{winname, Error, FileHandle, FileId, FileKind, FileSystem, Metadata, Result};
 
-const BUFFER: u64 = 4 << 20;
+pub const BUFFER: u64 = 4 << 20;
 
 pub struct Report {
     pub files: usize,

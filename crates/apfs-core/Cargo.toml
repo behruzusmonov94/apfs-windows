@@ -9,6 +9,7 @@ license.workspace = true
 vfs-core.workspace = true
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 lzfse_rust = "0.2"
+caseless = "0.2"
 unicode-normalization = "0.1"
 
 [dev-dependencies]

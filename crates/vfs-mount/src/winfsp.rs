@@ -399,6 +399,8 @@ fn status(e: &Error) -> NTSTATUS {
         Error::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
         Error::NotADirectory => STATUS_OBJECT_PATH_NOT_FOUND,
         Error::NotAFile => STATUS_FILE_IS_A_DIRECTORY,
+        // Only changes can fail this way, and the drive is read-only.
+        Error::AlreadyExists | Error::NotEmpty | Error::NoSpace => STATUS_MEDIA_WRITE_PROTECTED,
         Error::Unsupported(_) => STATUS_NOT_SUPPORTED,
         Error::Corrupt(_) => STATUS_FILE_CORRUPT_ERROR,
         Error::Io(e) if e.kind() == io::ErrorKind::PermissionDenied => STATUS_ACCESS_DENIED,

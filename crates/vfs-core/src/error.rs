@@ -12,6 +12,9 @@ pub enum Error {
     NotFound,
     NotADirectory,
     NotAFile,
+    AlreadyExists,
+    NotEmpty,
+    NoSpace,
 }
 
 impl Error {
@@ -32,6 +35,9 @@ impl fmt::Display for Error {
             Error::NotFound => f.write_str("no such file or directory"),
             Error::NotADirectory => f.write_str("not a directory"),
             Error::NotAFile => f.write_str("not a regular file"),
+            Error::AlreadyExists => f.write_str("name already exists"),
+            Error::NotEmpty => f.write_str("directory is not empty"),
+            Error::NoSpace => f.write_str("not enough free space"),
         }
     }
 }
