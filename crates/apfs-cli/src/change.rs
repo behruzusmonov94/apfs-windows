@@ -1,4 +1,4 @@
-//! Commands that change an image.
+//! Commands that change a volume.
 
 use std::{
     fs::{self, File},
@@ -14,7 +14,7 @@ use vfs_core::{winname, BlockDevice, Error, FileDevice, FileId, FileKind, FileSy
 use crate::{
     choose,
     copy::{Report, BUFFER},
-    Source,
+    Source, Target,
 };
 
 /// Large files are deleted in steps of this size, to keep transactions small.
@@ -28,8 +28,13 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn open(source: &'a Source) -> Result<Self> {
-        let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_image_for_writing(&source.disk)?);
+    fn open(target: &'a Target) -> Result<Self> {
+        let source = &target.source;
+        let dev: Arc<dyn BlockDevice> = Arc::new(if target.real_disk {
+            open_real_disk(source)?
+        } else {
+            FileDevice::open_image_for_writing(&source.disk)?
+        });
         let writer = begin(source, &dev)?;
         Ok(Self { source, dev, writer })
     }
@@ -60,30 +65,40 @@ impl<'a> Session<'a> {
     }
 }
 
+#[cfg(windows)]
+fn open_real_disk(source: &Source) -> Result<FileDevice> {
+    FileDevice::open_disk_for_writing(&source.disk)
+}
+
+#[cfg(not(windows))]
+fn open_real_disk(_: &Source) -> Result<FileDevice> {
+    Err(Error::Unsupported("writing to real disks on this system; macOS can do that itself".into()))
+}
+
 fn begin(source: &Source, dev: &Arc<dyn BlockDevice>) -> Result<Writer> {
     let (container, volume) = choose(source, dev.clone())?;
     Writer::open(container, volume)
 }
 
-pub fn mkdir(source: &Source, path: &str) -> Result<()> {
-    let mut s = Session::open(source)?;
+pub fn mkdir(target: &Target, path: &str) -> Result<()> {
+    let mut s = Session::open(target)?;
     let (dir, name) = s.parent(path)?;
     s.writer.create_dir(dir, name)?;
     s.writer.commit()
 }
 
-pub fn mv(source: &Source, path: &str, new_path: &str) -> Result<()> {
-    let mut s = Session::open(source)?;
+pub fn mv(target: &Target, path: &str, new_path: &str) -> Result<()> {
+    let mut s = Session::open(target)?;
     let (dir, name) = s.parent(path)?;
     let (new_dir, new_name) = s.parent(new_path)?;
     s.writer.rename(dir, name, new_dir, new_name)?;
     s.writer.commit()
 }
 
-pub fn rm(source: &Source, path: &str, recursive: bool) -> Result<()> {
-    let mut s = Session::open(source)?;
+pub fn rm(target: &Target, path: &str, recursive: bool) -> Result<()> {
+    let mut s = Session::open(target)?;
     let (dir, name) = s.parent(path)?;
-    let (container, volume) = choose(source, s.dev.clone())?;
+    let (container, volume) = choose(&target.source, s.dev.clone())?;
     let vol = container.open_volume(volume)?;
     let top = vol.lookup(dir, name)?;
 
@@ -115,13 +130,13 @@ pub fn rm(source: &Source, path: &str, recursive: bool) -> Result<()> {
 }
 
 /// Copies a local file or tree to `path`, which must not exist yet.
-pub fn put(source: &Source, from: &Path, path: &str) -> Result<Report> {
+pub fn put(target: &Target, from: &Path, path: &str) -> Result<Report> {
     let mut report = Report { files: 0, bytes: 0, errors: Vec::new() };
-    let mut s = Session::open(source)?;
+    let mut s = Session::open(target)?;
     let (dir, name) = s.parent(path)?;
     let mut pending = vec![(from.to_path_buf(), dir, name.to_owned())];
     while let Some((from, dir, name)) = pending.pop() {
-        // Problems with a local file skip that file; problems with the image end the copy.
+        // Problems with a local file skip that file; problems with the volume end the copy.
         let local = match Local::open(&from) {
             Ok(local) => local,
             Err(e) => {

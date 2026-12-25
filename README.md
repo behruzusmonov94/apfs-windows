@@ -5,8 +5,8 @@ APFS on a Mac and use it on Windows like any other drive.
 
 **Status: early.** Reading works from the command line. Opening a disk as a
 Windows drive is implemented but has not been tried on real hardware yet.
-Writing is experimental and works only on disk images: real disks are only ever
-opened read-only.
+Writing is experimental: it works from the command line on images and, on
+Windows, on real disks. Use it only on disks that hold nothing you need.
 
 ## Opening an SSD as a Windows drive
 
@@ -40,13 +40,14 @@ apfs disks                     # Windows: find APFS disks
 apfs mount DISK [DRIVE]        # Windows: open as a read-only drive
 ```
 
-These change an image and refuse real disks. Keep a copy of the image:
+These change an image (keep a copy of it) or, with `--real-disk`, a real disk on
+Windows:
 
 ```
-apfs put   IMAGE FROM PATH     # copy a local file or tree into the image
-apfs mkdir IMAGE PATH
-apfs mv    IMAGE PATH NEW_PATH
-apfs rm    IMAGE PATH [-r]
+apfs put   DISK FROM PATH      # copy a local file or tree onto the volume
+apfs mkdir DISK PATH
+apfs mv    DISK PATH NEW_PATH
+apfs rm    DISK PATH [-r]
 ```
 
 `DISK` is an image or a raw device: `\\.\PhysicalDrive1` on Windows (run as
@@ -63,12 +64,29 @@ macOS (with `sudo`). If a disk has several volumes, choose one with
 | Compressed files (zlib, LZVN, LZFSE) | yes |
 | Encrypted (FileVault) volumes | planned |
 | Read-only drive on Windows (WinFsp) | implemented, not yet tried on real hardware |
-| Writing to image files from the command line | experimental |
-| Writing to real disks, writable Windows drive | planned |
+| Writing to images from the command line | experimental |
+| Writing to disks from the command line (Windows) | experimental, not yet tried on real hardware |
+| Writable Windows drive | planned |
 | Snapshots, sealed system volumes, Fusion Drives | no |
 
 Internal disks of Macs with a T2 or Apple silicon chip cannot be read on another
 computer: their keys never leave the chip.
+
+## Trying it on an empty disk
+
+1. On a Mac, erase the disk in Disk Utility: format APFS, scheme GUID Partition
+   Map. **This deletes everything on it.**
+2. On Windows, put `apfs.exe` and `scripts/try-disk.ps1` in one folder and run as
+   Administrator, with the number that `Get-Disk` shows:
+
+   ```
+   powershell -ExecutionPolicy Bypass -File try-disk.ps1 -Disk N
+   ```
+
+   It refuses disks that have files on them, writes about 2 GB, reads everything
+   back and prints the speed.
+3. Back on the Mac, run `scripts/check-disk.sh /Volumes/NAME`. It compares every
+   file and lets Apple's checker verify the volume.
 
 ## How writing works
 
@@ -103,8 +121,8 @@ reads. They also feed the driver thousands of damaged images to check that it
 never panics. Writing is tested by random changes, simulated power cuts and by
 taking turns with macOS on the same volume, with Apple's `fsck_apfs` checking the
 result each time. CI then mounts the same images on Windows, both as files and as an
-attached disk, compares every file again, writes to an image on Windows and
-checks that image on macOS.
+attached disk, compares every file again, writes to an
+image and to an attached virtual disk on Windows and checks both on macOS.
 
 The driver is written from Apple's published *Apple File System Reference*.
 Please do not copy code from GPL projects such as `apfs-fuse` or `linux-apfs-rw`.

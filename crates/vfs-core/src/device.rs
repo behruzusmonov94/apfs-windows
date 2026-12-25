@@ -23,6 +23,8 @@ pub struct FileDevice {
     size: u64,
     /// Raw devices only accept requests that are multiples of the sector size.
     align: u64,
+    /// Held for as long as a real disk is open for writing.
+    _lock: Option<File>,
 }
 
 /// Covers both 512-byte and 4K-sector drives.
@@ -35,25 +37,45 @@ impl FileDevice {
         let file = File::open(path)?;
         if is_raw_device(path, &file)? {
             let size = raw_device_size(&file)?;
-            Ok(Self { file, size, align: RAW_ALIGN })
+            Ok(Self { file, size, align: RAW_ALIGN, _lock: None })
         } else {
             let size = file.metadata()?.len();
-            Ok(Self { file, size, align: 1 })
+            Ok(Self { file, size, align: 1, _lock: None })
         }
     }
 
-    /// Opens a disk image for writing and locks it against other writers.
+    /// Opens a real disk for writing, such as `\\.\PhysicalDrive1`.
     ///
-    /// Real disks are refused: writing is still experimental.
+    /// Windows itself refuses writes to parts of the disk that it has mounted.
+    /// Other systems are not supported: macOS keeps its own state for every APFS
+    /// disk that is plugged in, and writing behind its back could destroy data.
+    #[cfg(windows)]
+    pub fn open_disk_for_writing(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let name = path.to_string_lossy().to_ascii_lowercase();
+        let number = name.strip_prefix(r"\\.\physicaldrive").and_then(|n| n.parse::<u32>().ok());
+        let Some(number) = number else {
+            return Err(crate::Error::unsupported(r"writing to anything but \\.\PhysicalDriveN"));
+        };
+        // Disks cannot be opened exclusively, so a file stands in for the lock.
+        let lock = File::create(std::env::temp_dir().join(format!("apfs-disk{number}.lock")))?;
+        lock.try_lock().map_err(|_| crate::Error::unsupported("another apfs program is writing to this disk"))?;
+        let file = File::options().read(true).write(true).open(path)?;
+        let size = raw_device_size(&file)?;
+        Ok(Self { file, size, align: RAW_ALIGN, _lock: Some(lock) })
+    }
+
+    /// Opens a disk image for writing and locks it against other writers.
+    /// Real disks are refused.
     pub fn open_image_for_writing(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if is_raw_device(path, &File::open(path)?)? {
-            return Err(crate::Error::unsupported("writing to real disks; only image files can be modified for now"));
+            return Err(crate::Error::unsupported("writing to a real disk without --real-disk"));
         }
         let file = File::options().read(true).write(true).open(path)?;
         file.try_lock().map_err(|_| crate::Error::unsupported("the image is in use by another program"))?;
         let size = file.metadata()?.len();
-        Ok(Self { file, size, align: 1 })
+        Ok(Self { file, size, align: 1, _lock: None })
     }
 
     fn check_range(&self, len: usize, offset: u64) -> Result<()> {
@@ -87,7 +109,10 @@ impl BlockDevice for FileDevice {
 
     fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
         self.check_range(buf.len(), offset)?;
-        // Files opened by `open` are read-only, so this fails for raw devices.
+        // The filesystem writes whole blocks, but a partition may start anywhere.
+        if self.align != 1 && !(offset.is_multiple_of(512) && buf.len().is_multiple_of(512)) {
+            return Err(crate::Error::unsupported("unaligned write to a disk"));
+        }
         Ok(write_all_at(&self.file, buf, offset)?)
     }
 
@@ -189,7 +214,9 @@ fn is_raw_device(_: &Path, file: &File) -> io::Result<bool> {
 
 #[cfg(windows)]
 fn is_raw_device(path: &Path, _: &File) -> io::Result<bool> {
-    Ok(path.to_string_lossy().starts_with(r"\\.\"))
+    // Windows accepts either slash here.
+    let path = path.to_string_lossy().replace('/', "\\");
+    Ok(path.starts_with(r"\\.\") || path.to_ascii_lowercase().starts_with(r"\\?\physicaldrive"))
 }
 
 #[cfg(target_os = "macos")]

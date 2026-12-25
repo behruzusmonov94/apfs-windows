@@ -14,7 +14,7 @@ use apfs_core::{find_containers, Container, Volume};
 use clap::{Args, Parser, Subcommand};
 use vfs_core::{BlockDevice, Error, FileDevice, FileKind, FileSystem, Result};
 
-/// Browse and copy files from APFS disks and images, and change files in images.
+/// Browse and copy files from APFS disks and images, and change what is on them.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -29,6 +29,17 @@ struct Source {
     /// Volume name or its number from `info`; needed if there are several
     #[arg(long)]
     volume: Option<String>,
+}
+
+/// Where the commands that change something do so.
+#[derive(Args)]
+struct Target {
+    #[command(flatten)]
+    source: Source,
+    /// Allow writing to a real disk (Windows only). EXPERIMENTAL: a bug could
+    /// destroy everything on it, so use only disks without anything you need
+    #[arg(long)]
+    real_disk: bool,
 }
 
 #[derive(Subcommand)]
@@ -58,32 +69,32 @@ enum Command {
         path: String,
         dest: PathBuf,
     },
-    /// Copy a local file or directory tree into an image, as PATH (experimental)
+    /// Copy a local file or directory tree onto the volume, as PATH (experimental)
     Put {
         #[command(flatten)]
-        source: Source,
+        target: Target,
         from: PathBuf,
         path: String,
     },
-    /// Create a directory in an image (experimental)
+    /// Create a directory (experimental)
     Mkdir {
         #[command(flatten)]
-        source: Source,
+        target: Target,
         path: String,
     },
-    /// Delete a file or directory in an image (experimental)
+    /// Delete a file or directory (experimental)
     Rm {
         #[command(flatten)]
-        source: Source,
+        target: Target,
         path: String,
         /// Delete a directory with everything in it
         #[arg(short)]
         recursive: bool,
     },
-    /// Rename or move a file or directory within an image (experimental)
+    /// Rename or move a file or directory within the volume (experimental)
     Mv {
         #[command(flatten)]
-        source: Source,
+        target: Target,
         path: String,
         new_path: String,
     },
@@ -180,8 +191,8 @@ fn run(command: Command) -> Result<bool> {
             out.flush()?;
             return Ok(report.errors.is_empty());
         }
-        Command::Put { source, from, path } => {
-            let report = change::put(&source, &from, &path)?;
+        Command::Put { target, from, path } => {
+            let report = change::put(&target, &from, &path)?;
             for e in &report.errors {
                 eprintln!("apfs: {e}");
             }
@@ -189,9 +200,9 @@ fn run(command: Command) -> Result<bool> {
             out.flush()?;
             return Ok(report.errors.is_empty());
         }
-        Command::Mkdir { source, path } => change::mkdir(&source, &path)?,
-        Command::Rm { source, path, recursive } => change::rm(&source, &path, recursive)?,
-        Command::Mv { source, path, new_path } => change::mv(&source, &path, &new_path)?,
+        Command::Mkdir { target, path } => change::mkdir(&target, &path)?,
+        Command::Rm { target, path, recursive } => change::rm(&target, &path, recursive)?,
+        Command::Mv { target, path, new_path } => change::mv(&target, &path, &new_path)?,
         #[cfg(windows)]
         Command::Disks => mount::disks(&mut out)?,
         #[cfg(windows)]

@@ -16,6 +16,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: Make an empty disk for the Windows job to write to
+        run: |
+          mkdir target/tmp/empty
+          hdiutil create -size 700m -fs APFS -volname Empty -layout GPTSPUD -type UDIF target/tmp/empty/empty.dmg
       # The Windows job mounts the images that macOS made here.
       - uses: actions/upload-artifact@v4
         with:
@@ -23,6 +27,7 @@ jobs:
           path: |
             target/tmp/*/test.dmg
             target/tmp/*/manifest.txt
+            target/tmp/empty/empty.dmg
           retention-days: 1
 
   windows:
@@ -81,11 +86,42 @@ jobs:
           target\release\apfs.exe rm written.dmg /many -r
           target\release\apfs.exe mv written.dmg /big.bin /docs/moved.bin
           target\release\apfs.exe ls written.dmg /
+      - name: Write to an attached disk
+        shell: powershell # the version that comes with Windows
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vhd = "$PWD\empty.vhd"
+          python scripts\make-vhd.py images\empty\empty.dmg $vhd
+          Mount-DiskImage $vhd | Out-Null
+          $number = (Get-DiskImage $vhd).Number
+          target\release\apfs.exe mkdir "\\.\PhysicalDrive$number" /no
+          if ($LASTEXITCODE -eq 0) { throw 'wrote to a disk without --real-disk' }
+          .\scripts\try-disk.ps1 -Disk $number -Apfs target\release\apfs.exe -BigMB 300 -Yes
+          $refused = $false
+          try { .\scripts\try-disk.ps1 -Disk $number -Apfs target\release\apfs.exe -Yes } catch { $refused = "$_" -like '*not empty*' }
+          if (-not $refused) { throw 'a disk with files on it was not refused' }
+          Dismount-DiskImage $vhd | Out-Null
+          # A fixed VHD is the raw disk plus a 512-byte footer.
+          $file = [IO.File]::OpenWrite($vhd)
+          $file.SetLength($file.Length - 512)
+          $file.Close()
+          Move-Item $vhd written-disk.dmg
+          exit 0
       - uses: actions/upload-artifact@v4
         with:
           name: written
-          path: written.dmg
+          path: |
+            written.dmg
+            written-disk.dmg
           retention-days: 1
+      # Everything needed to try a real disk.
+      - run: Copy-Item target\release\apfs.exe scripts\
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apfs-windows
+          path: |
+            scripts/apfs.exe
+            scripts/try-disk.ps1
 
   check-written:
     needs: windows
@@ -105,3 +141,7 @@ jobs:
           diff -r crates mnt/from-windows
           test ! -e mnt/many
           test "$(stat -f %z mnt/docs/moved.bin)" = 41943040
+      - name: Check the disk that Windows wrote to
+        run: |
+          hdiutil attach written-disk.dmg -nobrowse
+          scripts/check-disk.sh /Volumes/Empty
