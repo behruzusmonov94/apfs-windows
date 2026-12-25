@@ -65,7 +65,7 @@ macOS (with `sudo`). If a disk has several volumes, choose one with
 | Encrypted (FileVault) volumes | planned |
 | Read-only drive on Windows (WinFsp) | implemented, not yet tried on real hardware |
 | Writing to images from the command line | experimental |
-| Writing to disks from the command line (Windows) | experimental, not yet tried on real hardware |
+| Writing to disks from the command line (Windows) | experimental; passed a first test on a USB SSD |
 | Writable Windows drive | planned |
 | Snapshots, sealed system volumes, Fusion Drives | no |
 
