@@ -1,0 +1,15 @@
+[package]
+name = "vfs-core"
+description = "Filesystem-neutral building blocks: block devices, partitions, cache, filesystem traits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+quick_cache = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl"] }

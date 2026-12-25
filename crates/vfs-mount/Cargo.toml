@@ -1,0 +1,23 @@
+[package]
+name = "vfs-mount"
+description = "Mounts any vfs-core filesystem as a Windows drive through WinFsp (read-only)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vfs-core.workspace = true
+
+[dev-dependencies]
+sha2 = "0.10"
+apfs-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+] }

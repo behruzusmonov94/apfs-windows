@@ -1,0 +1,15 @@
+[package]
+name = "apfs-core"
+description = "Pure-Rust reader for Apple File System (APFS)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vfs-core.workspace = true
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+lzfse_rust = "0.2"
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+sha2 = "0.10"

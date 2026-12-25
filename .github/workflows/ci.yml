@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal -c clippy -c rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      # The Windows job mounts the images that macOS made here.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: images
+          path: |
+            target/tmp/*/test.dmg
+            target/tmp/*/manifest.txt
+          retention-days: 1
+
+  windows:
+    needs: macos
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+          path: images
+      - run: rustup toolchain install stable --profile minimal -c clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo build --release
+      - run: choco install winfsp -y --no-progress
+      - name: Mount an image and an attached disk, and compare every file
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dir = (Get-ChildItem images -Directory -Filter 'false-*' | Select-Object -First 1).FullName
+
+          function Test-Mount($disk) {
+            $p = Start-Process target\release\apfs.exe -ArgumentList 'mount', $disk, 'X:' -PassThru -NoNewWindow
+            try {
+              for ($i = 0; $i -lt 60 -and -not (Test-Path X:\hello.txt); $i++) {
+                if ($p.HasExited) { throw "apfs mount exited with code $($p.ExitCode)" }
+                Start-Sleep -Milliseconds 500
+              }
+              python scripts\check-mount.py X:\ "$dir\manifest.txt"
+            } finally {
+              if (-not $p.HasExited) { $p.Kill(); $p.WaitForExit() }
+            }
+          }
+
+          Test-Mount "$dir\test.dmg"
+
+          python scripts\make-vhd.py "$dir\test.dmg" "$dir\test.vhd"
+          Mount-DiskImage "$dir\test.vhd" -Access ReadOnly | Out-Null
+          $number = (Get-DiskImage "$dir\test.vhd").Number
+          target\release\apfs.exe disks
+          for ($i = 0; $i -lt 20 -and (Test-Path X:\); $i++) { Start-Sleep -Milliseconds 500 }
+          Test-Mount "\\.\PhysicalDrive$number"
+          Dismount-DiskImage "$dir\test.vhd" | Out-Null

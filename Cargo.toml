@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+vfs-core = { path = "crates/vfs-core" }
+apfs-core = { path = "crates/apfs-core" }
+vfs-mount = { path = "crates/vfs-mount" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Decompression and checksums are unusably slow in unoptimised test builds.
+[profile.dev]
+opt-level = 1

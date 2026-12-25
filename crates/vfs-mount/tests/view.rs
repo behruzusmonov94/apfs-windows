@@ -1,0 +1,123 @@
+//! Checks the Windows-side view of a real APFS image.
+#![cfg(target_os = "macos")]
+
+#[path = "../../apfs-core/tests/common/mod.rs"]
+mod common;
+
+use std::sync::Arc;
+
+use apfs_core::find_containers;
+use vfs_core::{Error, FileDevice};
+use vfs_mount::view::{
+    Options, View, ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_NORMAL, ATTR_REPARSE_POINT, MAX_NAME, TAG_SYMLINK,
+};
+
+fn view(case_sensitive: bool) -> View {
+    let dev = Arc::new(FileDevice::open(common::image(case_sensitive).join("test.dmg")).unwrap());
+    let container = Arc::new(find_containers(dev).unwrap().pop().unwrap());
+    let volume = container.open_volume(0).unwrap();
+    let (total_bytes, free_bytes) = volume.space().unwrap();
+    assert!(free_bytes > 0 && free_bytes < total_bytes && total_bytes < 200 << 20);
+    let label = volume.info().name.clone();
+    View::new(Arc::new(volume), Options { fs_name: "APFS".into(), label, total_bytes, free_bytes, case_sensitive })
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+#[test]
+fn paths() {
+    let v = view(false);
+    let root = v.find(&wide("\\")).unwrap();
+    assert!(root.is_dir());
+    assert_eq!(root.path, "\\");
+    let leaf = v.find(&wide("\\DOCS\\deep\\A\\b\\c\\LEAF.txt")).unwrap();
+    assert_eq!(leaf.path, "\\docs\\deep\\a\\b\\c\\leaf.txt");
+    assert_eq!((leaf.info.file_size, leaf.info.allocation_size, leaf.info.attributes), (5, 4096, ATTR_NORMAL));
+    // Between 2020 and 2100, in Windows time units.
+    assert!((132_223_104_000_000_000..157_469_184_000_000_000).contains(&leaf.info.last_write_time));
+
+    let error = |p: &str| v.find(&wide(p)).unwrap_err();
+    assert!(matches!(error("\\none"), Error::NotFound));
+    assert!(matches!(error("\\docs\\none"), Error::NotFound));
+    assert!(matches!(error("\\none\\x"), Error::NotADirectory));
+    assert!(matches!(error("\\hello.txt\\x"), Error::NotADirectory));
+    assert!(matches!(v.find(&[b'\\' as u16, 0xD800]), Err(Error::NotFound)));
+    assert!(matches!(view(true).find(&wide("\\HELLO.txt")), Err(Error::NotFound)));
+}
+
+#[test]
+fn listing_resumes_after_any_entry() {
+    let v = view(false);
+    let dir = v.find(&wide("\\many")).unwrap();
+    let all = v.list(&dir).unwrap();
+    assert_eq!(all.len(), 3000);
+    assert_eq!(View::after(&all, None).len(), 3000);
+    for (i, e) in all.iter().enumerate() {
+        assert_eq!(View::after(&all, Some(&e.name)).len(), 2999 - i);
+    }
+    let sizes: u64 = all.iter().map(|e| e.info.file_size).sum();
+    assert_eq!(sizes, (1..=3000).map(|i| format!("file {i}\n").len() as u64).sum());
+}
+
+#[test]
+fn unrepresentable_names() {
+    let v = view(false);
+    let dir = v.find(&wide("\\names")).unwrap();
+    let entries = v.list(&dir).unwrap();
+    assert_eq!(entries.len(), 5);
+    for e in entries {
+        let name = String::from_utf16(&e.name).unwrap();
+        assert!(
+            e.name.len() <= MAX_NAME && !name.contains([':', '?', '\\']) && !name.ends_with(['.', ' ']),
+            "{name:?}"
+        );
+        let found = v.find(&wide(&format!("\\names\\{name}"))).unwrap();
+        assert_eq!(found.info, e.info);
+        // Each file contains its own original name.
+        let mut buf = [0; 64];
+        let n = v.fs.open(found.id).unwrap().read_at(&mut buf, 0).unwrap();
+        let original = std::str::from_utf8(&buf[..n]).unwrap().trim_end_matches('\n');
+        assert_eq!(vfs_core::winname::encode(original), name);
+    }
+}
+
+#[test]
+fn symbolic_links() {
+    let v = view(false);
+    let target = |path: &str| {
+        let link = v.find(&wide(path)).unwrap();
+        assert!(link.is_link() && !link.is_dir());
+        assert_eq!(link.info.reparse_tag, TAG_SYMLINK);
+        let data = v.reparse_data(&link).unwrap();
+        let word = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]) as usize;
+        assert_eq!(data[..4], TAG_SYMLINK.to_le_bytes());
+        assert_eq!(word(4), data.len() - 8);
+        let text = |offset: usize, len: usize| {
+            let units: Vec<u16> =
+                data[20 + offset..][..len].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            String::from_utf16(&units).unwrap()
+        };
+        let (substitute, print) = (text(word(8), word(10)), text(word(12), word(14)));
+        assert_eq!(substitute, print);
+        (substitute, link.info.attributes & ATTR_DIRECTORY != 0)
+    };
+    assert_eq!(target("\\links\\file"), ("..\\hello.txt".into(), false));
+    assert_eq!(target("\\links\\dir"), ("..\\docs\\deep\\..\\deep\\a".into(), true));
+    assert_eq!(target("\\links\\absolute"), ("\\docs".into(), true));
+    assert_eq!(target("\\links\\broken"), ("missing".into(), false));
+    assert_eq!(target("\\links\\loop"), ("loop".into(), false));
+    // WinFsp resolves links in the middle of a path; the view reports them as an obstacle.
+    assert!(matches!(v.find(&wide("\\link\\a")), Err(Error::NotADirectory)));
+    let links = v.list(&v.find(&wide("\\links")).unwrap()).unwrap();
+    assert!(links.iter().all(|e| e.info.attributes & ATTR_REPARSE_POINT != 0));
+}
+
+#[test]
+fn dot_files_are_hidden() {
+    let v = view(false);
+    for e in v.list(&v.find(&wide("\\")).unwrap()).unwrap() {
+        assert_eq!(e.info.attributes & ATTR_HIDDEN != 0, e.name[0] == b'.' as u16);
+    }
+}

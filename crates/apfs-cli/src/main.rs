@@ -1,0 +1,185 @@
+mod copy;
+#[cfg(windows)]
+mod mount;
+
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
+};
+
+use apfs_core::{find_containers, Volume};
+use clap::{Args, Parser, Subcommand};
+use vfs_core::{Error, FileDevice, FileKind, FileSystem, Result};
+
+/// Browse and copy files from APFS disks and images (read-only).
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct Source {
+    /// Disk image or raw device, e.g. \\.\PhysicalDrive1 or /dev/rdisk4
+    disk: PathBuf,
+    /// Volume name or its number from `info`; needed if there are several
+    #[arg(long)]
+    volume: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show containers and volumes
+    Info { disk: PathBuf },
+    /// List a directory
+    Ls {
+        #[command(flatten)]
+        source: Source,
+        #[arg(default_value = "/")]
+        path: String,
+        /// Show permissions and size
+        #[arg(short)]
+        long: bool,
+    },
+    /// Write a file to standard output
+    Cat {
+        #[command(flatten)]
+        source: Source,
+        path: String,
+    },
+    /// Copy a file or directory tree to DEST, which must not exist yet
+    Cp {
+        #[command(flatten)]
+        source: Source,
+        path: String,
+        dest: PathBuf,
+    },
+    /// Find connected disks that contain APFS volumes (run as Administrator)
+    #[cfg(windows)]
+    Disks,
+    /// Open a volume as a read-only drive until Ctrl+C is pressed
+    #[cfg(windows)]
+    #[command(after_help = vfs_mount::WINFSP_NOTICE)]
+    Mount {
+        #[command(flatten)]
+        source: Source,
+        /// Drive letter, e.g. E: [default: first free letter from E:]
+        drive: Option<String>,
+    },
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse().command) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("apfs: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Returns false if some files could not be copied.
+fn run(command: Command) -> Result<bool> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    match command {
+        Command::Info { disk } => {
+            let mut number = 0;
+            for container in find_containers(Arc::new(FileDevice::open(disk)?))? {
+                writeln!(out, "Container: {} MiB, {}-byte blocks", container.size() >> 20, container.block_size())?;
+                for v in container.volumes()? {
+                    let mut notes = vec![if v.case_sensitive { "case-sensitive" } else { "case-insensitive" }];
+                    notes.extend(v.encrypted.then_some("encrypted"));
+                    notes.extend(v.sealed.then_some("sealed"));
+                    writeln!(
+                        out,
+                        "  [{number}] {}: {} MiB used, {} files, {} directories ({})",
+                        v.name.escape_debug(),
+                        v.used_bytes >> 20,
+                        v.files,
+                        v.directories,
+                        notes.join(", ")
+                    )?;
+                    number += 1;
+                }
+            }
+            if number == 0 {
+                return Err(Error::Unsupported("no APFS volumes on this disk".into()));
+            }
+        }
+        Command::Ls { source, path, long } => {
+            let vol = open_volume(&source)?;
+            let mut entries = vol.read_dir(vol.resolve(&path)?)?;
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            for e in entries {
+                if long {
+                    let m = vol.metadata(e.id)?;
+                    let kind = match m.kind {
+                        FileKind::Directory => 'd',
+                        FileKind::Symlink => 'l',
+                        FileKind::File => '-',
+                        FileKind::Other => '?',
+                    };
+                    write!(out, "{kind}{:04o} {:>12} ", m.mode, m.size)?;
+                }
+                // Escaped so a hostile name cannot send terminal control codes.
+                write!(out, "{}", e.name.escape_debug())?;
+                match e.kind {
+                    FileKind::Directory => writeln!(out, "/")?,
+                    FileKind::Symlink if long => writeln!(out, " -> {}", vol.read_link(e.id)?.escape_debug())?,
+                    _ => writeln!(out)?,
+                }
+            }
+        }
+        Command::Cat { source, path } => {
+            let vol = open_volume(&source)?;
+            let file = vol.open(vol.resolve(&path)?)?;
+            copy::stream(&*file, &mut out)?;
+        }
+        Command::Cp { source, path, dest } => {
+            let vol = open_volume(&source)?;
+            let report = copy::tree(&vol, vol.resolve(&path)?, &dest)?;
+            for e in &report.errors {
+                eprintln!("apfs: {e}");
+            }
+            writeln!(out, "{} files, {} MiB copied, {} errors", report.files, report.bytes >> 20, report.errors.len())?;
+            out.flush()?;
+            return Ok(report.errors.is_empty());
+        }
+        #[cfg(windows)]
+        Command::Disks => mount::disks(&mut out)?,
+        #[cfg(windows)]
+        Command::Mount { source, drive } => mount::run(open_volume(&source)?, drive)?,
+    }
+    out.flush()?;
+    Ok(true)
+}
+
+fn open_volume(source: &Source) -> Result<Volume> {
+    let mut all = Vec::new();
+    for container in find_containers(Arc::new(FileDevice::open(&source.disk)?))? {
+        let container = Arc::new(container);
+        for info in container.volumes()? {
+            all.push((container.clone(), info));
+        }
+    }
+    let chosen = match &source.volume {
+        Some(want) => all
+            .iter()
+            .position(|(_, v)| v.name == *want)
+            .or_else(|| want.parse().ok().filter(|&n: &usize| n < all.len()))
+            .ok_or_else(|| Error::Unsupported(format!("no volume called {want:?}; see `apfs info`")))?,
+        None if all.len() == 1 => 0,
+        None => {
+            return Err(Error::Unsupported(format!(
+                "{} APFS volumes on this disk; pick one with --volume (see `apfs info`)",
+                all.len()
+            )))
+        }
+    };
+    all[chosen].0.open_volume(all[chosen].1.index)
+}
