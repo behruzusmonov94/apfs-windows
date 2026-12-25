@@ -141,9 +141,8 @@ def names_and_times():
     write(f"{d}\\cASE.txt", b"again")
     assert abs(os.path.getmtime(f"{d}\\cASE.txt") - before) < 60
     os.utime(f"{d}\\cASE.txt", (1_600_000_000, 1_600_000_000))
-    write(f"{d}\\cASE.txt", b"in place"[:5], "r+b")
-    with open(f"{d}\\cASE.txt", "rb") as f:
-        assert abs(os.fstat(f.fileno()).st_mtime - before) < 60
+    # Changed in place, the new time must be on the disk; see after reopening.
+    write(f"{d}\\cASE.txt", b"place", "r+b")
 
 
 def changes():
@@ -281,6 +280,8 @@ with Mount("--write", *options):
 # Ending the program without closing the drive loses only the last seconds.
 with Mount():
     assert tree(TOP) == expected, "different after closing and opening again"
+    assert time.time() - os.path.getmtime(f"{TOP}\\names\\cASE.txt") < 600, "old modification time"
+    assert os.path.getmtime(f"{TOP}\\cmd-copy.txt") == 1_500_000_000, "the copy has another time"
     fails(lambda: write(f"{TOP}\\no", b""))
 mount = Mount("--write", *options)
 write(f"{TOP}\\survives.txt", b"written some time before the crash")
