@@ -96,7 +96,10 @@ jobs:
           $number = (Get-DiskImage $vhd).Number
           target\release\apfs.exe mkdir "\\.\PhysicalDrive$number" /no
           if ($LASTEXITCODE -eq 0) { throw 'wrote to a disk without --real-disk' }
-          .\scripts\try-disk.ps1 -Disk $number -Apfs target\release\apfs.exe -BigMB 300 -Yes
+          # Started the way the README says, with apfs.exe in the same folder.
+          Copy-Item target\release\apfs.exe scripts\
+          powershell -ExecutionPolicy Bypass -File scripts\try-disk.ps1 -Disk $number -BigMB 300 -Yes
+          if ($LASTEXITCODE -ne 0) { throw 'try-disk.ps1 failed' }
           $refused = $false
           try { .\scripts\try-disk.ps1 -Disk $number -Apfs target\release\apfs.exe -Yes } catch { $refused = "$_" -like '*not empty*' }
           if (-not $refused) { throw 'a disk with files on it was not refused' }
@@ -115,7 +118,6 @@ jobs:
             written-disk.dmg
           retention-days: 1
       # Everything needed to try a real disk.
-      - run: Copy-Item target\release\apfs.exe scripts\
       - uses: actions/upload-artifact@v4
         with:
           name: apfs-windows

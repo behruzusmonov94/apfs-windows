@@ -3,11 +3,13 @@
 # Afterwards run check-disk.sh on a Mac, which checks the disk independently.
 param(
     [Parameter(Mandatory)][int]$Disk,
-    [string]$Apfs = "$PSScriptRoot\apfs.exe",
+    [string]$Apfs, # default: apfs.exe next to this script
     [int]$BigMB = 2048,
     [switch]$Yes # do not ask; for automated tests
 )
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell does not know $PSScriptRoot yet while it reads the parameters.
+if (-not $Apfs) { $Apfs = Join-Path $PSScriptRoot 'apfs.exe' }
 $device = "\\.\PhysicalDrive$Disk"
 
 function Invoke-Apfs {
