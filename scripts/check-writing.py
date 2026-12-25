@@ -139,6 +139,10 @@ def names_and_times():
     before = time.time()
     write(f"{d}\\cASE.txt", b"again")
     assert abs(os.path.getmtime(f"{d}\\cASE.txt") - before) < 60
+    os.utime(f"{d}\\cASE.txt", (1_600_000_000, 1_600_000_000))
+    write(f"{d}\\cASE.txt", b"in place"[:5], "r+b")
+    with open(f"{d}\\cASE.txt", "rb") as f:
+        assert abs(os.fstat(f.fileno()).st_mtime - before) < 60
 
 
 def changes():

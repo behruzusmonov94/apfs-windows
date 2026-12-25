@@ -10,7 +10,7 @@ use std::{
     sync::{Mutex, MutexGuard, OnceLock},
 };
 
-use vfs_core::{Error, FileHandle, Result, WritableFileSystem};
+use vfs_core::{Error, FileHandle, FileId, Result, WritableFileSystem};
 use windows_sys::Win32::{
     Foundation::{
         LocalFree, HMODULE, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
@@ -579,6 +579,7 @@ unsafe extern "C" fn overwrite(
         let state = state(fs);
         let id = context(ctx).node().id;
         writer(state)?.set_size(id, 0).map_err(|e| status(&e))?;
+        touch(state, id)?;
         current_info(state, ctx, info)
     })
 }
@@ -631,6 +632,9 @@ unsafe extern "C" fn write(
         }
         if !data.is_empty() {
             writer.write(id, offset, data).map_err(|e| status(&e))?;
+            if constrained == 0 {
+                touch(state, id)?;
+            }
         }
         *transferred = data.len() as u32;
         current_info(state, ctx, info)
@@ -687,6 +691,9 @@ unsafe extern "C" fn set_file_size(
         // Space is not reserved in advance, but a file never exceeds its allocation.
         if is_allocation_size == 0 || size < writer.metadata(id).map_err(|e| status(&e))?.size {
             writer.set_size(id, size).map_err(|e| status(&e))?;
+        }
+        if is_allocation_size == 0 {
+            touch(state, id)?;
         }
         current_info(state, ctx, info)
     })
@@ -783,6 +790,13 @@ unsafe fn return_node(state: &State, node: Node, ctx: *mut *mut c_void, info: *m
     }
     *info = node.info;
     *ctx = Open::into_context(node);
+}
+
+/// Marks a file as modified now. `cleanup` does so too, but Windows keeps showing
+/// the properties it got last, so they should already have the new time. Not for
+/// delayed writes from the cache: a program may have set another time meanwhile.
+fn touch(state: &State, id: FileId) -> std::result::Result<(), NTSTATUS> {
+    state.view.set_times(id, 0, 0, file_time_now()).map_err(|e| status(&e))
 }
 
 unsafe fn current_info(state: &State, ctx: *mut c_void, info: *mut FileInfo) -> std::result::Result<(), NTSTATUS> {
