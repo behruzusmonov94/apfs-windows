@@ -9,16 +9,13 @@ use std::{
 };
 
 use apfs_core::Writer;
-use vfs_core::{winname, BlockDevice, Error, FileDevice, FileId, FileKind, FileSystem, Result};
+use vfs_core::{winname, BlockDevice, Error, FileDevice, FileId, FileKind, FileSystem, Result, Times};
 
 use crate::{
     choose,
     copy::{Report, BUFFER},
     Source, Target,
 };
-
-/// Large files are deleted in steps of this size, to keep transactions small.
-const DELETE_STEP: u64 = 1 << 30;
 
 /// A series of transactions on one volume.
 struct Session<'a> {
@@ -30,11 +27,7 @@ struct Session<'a> {
 impl<'a> Session<'a> {
     fn open(target: &'a Target) -> Result<Self> {
         let source = &target.source;
-        let dev: Arc<dyn BlockDevice> = Arc::new(if target.real_disk {
-            open_real_disk(source)?
-        } else {
-            FileDevice::open_image_for_writing(&source.disk)?
-        });
+        let dev: Arc<dyn BlockDevice> = Arc::new(open_for_writing(target)?);
         let writer = begin(source, &dev)?;
         Ok(Self { source, dev, writer })
     }
@@ -65,6 +58,14 @@ impl<'a> Session<'a> {
     }
 }
 
+pub fn open_for_writing(target: &Target) -> Result<FileDevice> {
+    if target.real_disk {
+        open_real_disk(&target.source)
+    } else {
+        FileDevice::open_image_for_writing(&target.source.disk)
+    }
+}
+
 #[cfg(windows)]
 fn open_real_disk(source: &Source) -> Result<FileDevice> {
     FileDevice::open_disk_for_writing(&source.disk)
@@ -91,7 +92,7 @@ pub fn mv(target: &Target, path: &str, new_path: &str) -> Result<()> {
     let mut s = Session::open(target)?;
     let (dir, name) = s.parent(path)?;
     let (new_dir, new_name) = s.parent(new_path)?;
-    s.writer.rename(dir, name, new_dir, new_name)?;
+    s.writer.rename(dir, name, new_dir, new_name, false)?;
     s.writer.commit()
 }
 
@@ -114,12 +115,7 @@ pub fn rm(target: &Target, path: &str, recursive: bool) -> Result<()> {
     }
     for (dir, name, id, kind) in all.into_iter().rev() {
         if kind == FileKind::File {
-            let meta = vol.metadata(id)?;
-            let mut size = meta.size;
-            // Hard links are refused by `remove`, so do not cut those off.
-            while size > DELETE_STEP && meta.links == 1 {
-                size -= DELETE_STEP;
-                s.writer.truncate(id, size)?;
+            while s.writer.shrink(id, 0)? {
                 s = s.checkpoint()?;
             }
         }
@@ -177,7 +173,7 @@ pub fn put(target: &Target, from: &Path, path: &str) -> Result<Report> {
                     report.errors.push(format!("{}: {e}", from.display()));
                     continue;
                 }
-                s.writer.set_times(id, None, modified)?;
+                s.writer.set_times(id, Times { modified, ..Default::default() })?;
                 report.files += 1;
                 report.bytes += size;
             }
@@ -190,7 +186,7 @@ pub fn put(target: &Target, from: &Path, path: &str) -> Result<Report> {
 
 enum Local {
     Directory(Vec<PathBuf>),
-    File(File, Option<u64>),
+    File(File, Option<i64>),
 }
 
 impl Local {
@@ -203,7 +199,7 @@ impl Local {
         if !meta.is_file() {
             return Err(Error::Unsupported("copying links and special files".into()));
         }
-        let since_epoch = |t: SystemTime| Some(t.duration_since(UNIX_EPOCH).ok()?.as_nanos() as u64);
+        let since_epoch = |t: SystemTime| Some(t.duration_since(UNIX_EPOCH).ok()?.as_nanos() as i64);
         Ok(Self::File(File::open(path)?, meta.modified().ok().and_then(since_epoch)))
     }
 }

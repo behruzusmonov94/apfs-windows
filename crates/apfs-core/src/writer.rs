@@ -6,9 +6,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use vfs_core::{Error, FileId, FileKind, Result};
+use vfs_core::{Error, FileId, FileKind, Result, Times};
 
 use crate::{
+    btree::Visit,
     bytes::{put_u16, put_u32, put_u64, slice, text, u16_at, u32_at, u64_at},
     container::{Container, INCOMPAT_CASE_INSENSITIVE, INCOMPAT_NORMALIZATION_INSENSITIVE},
     name::NameRules,
@@ -49,6 +50,7 @@ const OWNER: usize = 72;
 const MODE: usize = 80;
 const FIELDS: usize = 92;
 const FLAG_DIR_STATS: u64 = 0x2 | 0x4;
+const FLAG_SPARSE: u64 = 0x200;
 const FLAG_NO_RESOURCE_FORK: u64 = 0x8000;
 const UF_COMPRESSED: u32 = 0x20;
 const FIELD_NAME: u8 = 4;
@@ -56,6 +58,7 @@ const FIELD_DSTREAM: u8 = 8;
 const FIELD_SPARSE: u8 = 13;
 const FIELD_NAME_FLAGS: u8 = 0x2;
 const FIELD_SYSTEM: u8 = 0x20;
+const FIELD_SPARSE_FLAGS: u8 = 0x28;
 
 const ROOT_DIR: u64 = 2;
 /// Ids below this are reserved by the filesystem.
@@ -78,6 +81,9 @@ pub struct Writer {
     extents: EditTree,
     omap: EditTree,
     broken: bool,
+    /// Leave modification times alone when contents change; the caller sets them.
+    pub(crate) keep_times: bool,
+    index: usize,
 }
 
 fn key(id: u64, kind: u8) -> Vec<u8> {
@@ -159,6 +165,8 @@ impl Writer {
             rules: NameRules { fold_case: info.incompat & INCOMPAT_CASE_INSENSITIVE != 0 },
             volume_oid,
             broken: false,
+            keep_times: false,
+            index: volume,
             superblock: sb,
             env,
         })
@@ -171,7 +179,11 @@ impl Writer {
     /// Whether so much is pending that the changes should be committed now.
     /// Going far beyond this point makes [`Writer::commit`] fail.
     pub fn should_commit(&self) -> bool {
-        self.env.should_commit()
+        self.env.should_commit() || !self.has_room(0, true)
+    }
+
+    fn has_room(&self, blocks: u64, frees_space: bool) -> bool {
+        self.env.has_room(blocks + 2 * self.files.changed_nodes() as u64, frees_space)
     }
 
     /// Runs one operation. If it fails after changing something, the pending
@@ -186,16 +198,86 @@ impl Writer {
         result
     }
 
+    /// Fails before anything is changed if the disk is too full for an operation
+    /// that needs `blocks` for data, with a reserve for the trees and the commit.
+    fn require_space(&self, blocks: u64, frees_space: bool) -> Result<()> {
+        if self.has_room(blocks, frees_space) {
+            Ok(())
+        } else {
+            Err(Error::NoSpace)
+        }
+    }
+
+    /// Whether an operation failed half-way, so that nothing can be committed.
+    pub(crate) fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.files.is_dirty() || self.extents.is_dirty()
+    }
+
+    /// Visits the file-system records from the first that `position` does not call `Less`.
+    pub(crate) fn scan(&mut self, position: &dyn Fn(&[u8]) -> Ordering, visit: &mut Visit<'_>) -> Result<()> {
+        self.files.scan(&self.env, position, visit)
+    }
+
+    /// Total and free bytes, counting pending changes.
+    pub(crate) fn space(&self) -> Result<(u64, u64)> {
+        let (c, bs) = (&self.env.container, self.env.block_size as i64);
+        let used = c.volumes()?.iter().fold(0u64, |sum, v| sum.saturating_add(v.used_bytes));
+        let used = used.saturating_add_signed(self.env.volume_blocks.saturating_mul(bs));
+        Ok((c.size(), c.size().saturating_sub(used)))
+    }
+
+    pub(crate) fn size(&mut self, id: FileId) -> Result<u64> {
+        let inode = self.inode(id)?;
+        field(&inode, FIELD_DSTREAM)?.map_or(Ok(0), |f| u64_at(&f, 0))
+    }
+
+    /// Where `len` bytes of a file are: (length, position on the device or none for a hole).
+    pub(crate) fn locate(&mut self, id: FileId, offset: u64, len: u64) -> Result<Vec<(u64, Option<u64>)>> {
+        let stream = u64_at(&self.inode(id)?, PRIVATE_ID)?;
+        let end = offset + len.min(self.size(id)?.saturating_sub(offset));
+        let start = match self.files.floor(&self.env, &key_with(stream, FILE_EXTENT, offset))? {
+            Some((k, _)) if head(&k) == (stream, FILE_EXTENT) => k,
+            _ => key_with(stream, FILE_EXTENT, offset),
+        };
+        let extents = self.files.collect(&self.env, &start, &mut |k, _| {
+            head(k) == (stream, FILE_EXTENT) && u64_at(k, 8).is_ok_and(|at| at < end)
+        })?;
+        let (mut at, mut out) = (offset, Vec::new());
+        for (k, v) in extents {
+            let (first, len, block) = self.file_extent(&k, &v)?;
+            let to = (first + len).min(end);
+            if first > at {
+                out.push((first - at, None));
+                at = first;
+            }
+            if to > at {
+                let on_disk = (block != 0).then(|| block * self.env.block_size as u64 + (at - first));
+                out.push((to - at, on_disk));
+                at = to;
+            }
+        }
+        if at < end {
+            out.push((end - at, None));
+        }
+        Ok(out)
+    }
+
     /// Finds an entry; the id is that of the file, not of a symlink's target.
     pub fn lookup(&mut self, dir: FileId, name: &str) -> Result<FileId> {
         Ok(self.find(dir, name)?.ok_or(Error::NotFound)?.id)
     }
 
     pub fn create_file(&mut self, dir: FileId, name: &str) -> Result<FileId> {
+        self.require_space(0, false)?;
         self.operation(|w| w.create(dir, name, 0o100644))
     }
 
     pub fn create_dir(&mut self, dir: FileId, name: &str) -> Result<FileId> {
+        self.require_space(0, false)?;
         self.operation(|w| w.create(dir, name, 0o040755))
     }
 
@@ -228,18 +310,14 @@ impl Writer {
 
     /// Writes `data` at `offset`, growing the file if needed.
     pub fn write(&mut self, id: FileId, offset: u64, data: &[u8]) -> Result<()> {
+        self.require_space(data.len() as u64 / self.env.block_size as u64 + 2, false)?;
         self.operation(|w| w.write_now(id, offset, data))
     }
 
     fn write_now(&mut self, id: FileId, offset: u64, data: &[u8]) -> Result<()> {
         offset.checked_add(data.len() as u64).filter(|&e| e < 1 << 60).ok_or(Error::NoSpace)?;
-        let size = self.stream_for_writing(id)?.size;
-        // The space between the old end and the new data must read as zeros.
-        let mut at = size;
-        while at < offset {
-            let n = PIECE.min(offset - at);
-            self.write_piece(id, at, &vec![0; n as usize])?;
-            at += n;
+        if self.stream_for_writing(id)?.size < offset {
+            self.extend(id, offset)?;
         }
         for (i, piece) in data.chunks(PIECE as usize).enumerate() {
             self.write_piece(id, offset + i as u64 * PIECE, piece)?;
@@ -249,18 +327,21 @@ impl Writer {
 
     /// Cuts a file off, or extends it with zeros.
     pub fn truncate(&mut self, id: FileId, size: u64) -> Result<()> {
+        let frees_space = size <= self.size(id)?;
+        // The last block is written anew.
+        self.require_space(1, frees_space)?;
         self.operation(|w| w.truncate_now(id, size))
     }
 
     fn truncate_now(&mut self, id: FileId, size: u64) -> Result<()> {
         let stream = self.stream_for_writing(id)?;
         if size >= stream.size {
-            return self.write_now(id, size, &[]);
+            return if size < 1 << 60 { self.extend(id, size) } else { Err(Error::NoSpace) };
         }
         let bs = self.env.block_size as u64;
         let keep = size.next_multiple_of(bs);
         let holes = self.punch(stream.id, keep, u64::MAX)?;
-        self.update_stream(id, size, 0, holes)?;
+        self.update_stream(id, size, 0, -(holes as i64))?;
         let tail = size % bs;
         if tail != 0 {
             // Clear what is left behind the new end in the last block.
@@ -271,26 +352,93 @@ impl Writer {
         Ok(())
     }
 
-    pub fn set_times(&mut self, id: FileId, created: Option<u64>, modified: Option<u64>) -> Result<()> {
-        self.operation(|w| w.set_times_now(id, created, modified))
+    /// Grows a file. The new part is a hole, which reads as zeros and takes no space.
+    fn extend(&mut self, id: FileId, size: u64) -> Result<()> {
+        let bs = self.env.block_size as u64;
+        let stream = self.stream_for_writing(id)?;
+        let from = stream.size.next_multiple_of(bs);
+        if stream.size < from.min(size) {
+            // What follows the old end in its last block may be anything.
+            self.write_piece(id, stream.size, &vec![0; (from.min(size) - stream.size) as usize])?;
+        }
+        let to = size.next_multiple_of(bs);
+        if from < to {
+            let before = self.punch(stream.id, from, to)?;
+            let mut hole = vec![0; 24];
+            put_u64(&mut hole, 0, to - from);
+            self.files.put(&mut self.env, &key_with(stream.id, FILE_EXTENT, from), &hole)?;
+            self.ensure_stream(stream.id)?;
+            self.update_stream(id, size, 0, (to - from) as i64 - before as i64)?;
+        }
+        Ok(())
     }
 
-    fn set_times_now(&mut self, id: FileId, created: Option<u64>, modified: Option<u64>) -> Result<()> {
-        let mut inode = self.inode(id)?;
-        for (field, value) in [(CREATED, created), (MODIFIED, modified)] {
-            if let Some(v) = value {
-                put_u64(&mut inode, field, v);
-            }
+    /// Cuts a large file down towards `size`, a bounded amount at a time.
+    /// Returns whether to call again, after committing if `should_commit` says so;
+    /// the rest is then small enough for [`Writer::truncate`] or [`Writer::remove`].
+    pub fn shrink(&mut self, id: FileId, size: u64) -> Result<bool> {
+        self.require_space(0, true)?;
+        self.operation(|w| w.shrink_now(id, size))
+    }
+
+    fn shrink_now(&mut self, id: FileId, size: u64) -> Result<bool> {
+        const SMALL: u64 = 4 << 20;
+        const STEP: u64 = 1 << 30;
+        let inode = self.inode(id)?;
+        let stream = u64_at(&inode, PRIVATE_ID)?;
+        let refs = self.files.get(&self.env, &key(stream, DSTREAM))?.map_or(Ok(1), |v| u32_at(&v, 0))?;
+        let plain = u16_at(&inode, MODE)? & 0o170000 == 0o100000 && u32_at(&inode, BSD_FLAGS)? & UF_COMPRESSED == 0;
+        // Shared contents are not freed, so there is nothing to do bit by bit.
+        if !plain || refs != 1 || u32_at(&inode, LINKS)? != 1 {
+            return Ok(false);
         }
-        self.files.put(&mut self.env, &key(id, INODE), &inode)
+        let mut end = field(&inode, FIELD_DSTREAM)?.map_or(Ok(0), |f| u64_at(&f, 0))?;
+        let target = size.checked_next_multiple_of(self.env.block_size as u64).ok_or(Error::NoSpace)?;
+        let mut done = 0;
+        while end > target.saturating_add(SMALL) {
+            if done >= STEP || self.should_commit() && done > 0 {
+                return Ok(true);
+            }
+            let last = self.files.floor(&self.env, &key_with(stream, FILE_EXTENT, u64::MAX))?;
+            let Some((k, v)) = last.filter(|(k, _)| head(k) == (stream, FILE_EXTENT)) else { return Ok(false) };
+            let (at, len, _) = self.file_extent(&k, &v)?;
+            let from = at.max(target).max((at + len).saturating_sub(STEP));
+            if from >= at + len {
+                return Ok(false);
+            }
+            let holes = self.punch(stream, from, u64::MAX)?;
+            end = end.min(from);
+            self.update_stream(id, end, 0, -(holes as i64))?;
+            done += at + len - from;
+        }
+        Ok(false)
+    }
+
+    pub fn set_times(&mut self, id: FileId, times: Times) -> Result<()> {
+        self.require_space(0, true)?;
+        self.operation(|w| {
+            let mut inode = w.inode(id)?;
+            for (field, value) in [(CREATED, times.created), (MODIFIED, times.modified), (ACCESSED, times.accessed)] {
+                if let Some(v) = value {
+                    put_u64(&mut inode, field, v as u64);
+                }
+            }
+            w.files.put(&mut w.env, &key(id, INODE), &inode)
+        })
     }
 
     /// Deletes a file, a symlink or an empty directory.
     pub fn remove(&mut self, dir: FileId, name: &str) -> Result<()> {
+        self.require_space(0, true)?;
         self.operation(|w| w.remove_now(dir, name))
     }
 
-    fn remove_now(&mut self, dir: FileId, name: &str) -> Result<()> {
+    /// Whether [`Writer::remove`] would accept the entry.
+    pub fn check_remove(&mut self, dir: FileId, name: &str) -> Result<()> {
+        self.removable(dir, name).map(drop)
+    }
+
+    fn removable(&mut self, dir: FileId, name: &str) -> Result<(Found, Vec<u8>)> {
         self.directory(dir)?;
         let entry = self.find(dir, name)?.ok_or(Error::NotFound)?;
         if entry.id < FIRST_USER_ID {
@@ -305,6 +453,11 @@ impl Writer {
         } else if links != 1 {
             return Err(Error::unsupported("deleting one of several hard links"));
         }
+        Ok((entry, inode))
+    }
+
+    fn remove_now(&mut self, dir: FileId, name: &str) -> Result<()> {
+        let (entry, inode) = self.removable(dir, name)?;
         self.unlink(dir, &entry.key)?;
 
         let stream = u64_at(&inode, PRIVATE_ID)?;
@@ -330,13 +483,14 @@ impl Writer {
         self.count(entry.kind, -1)
     }
 
-    /// Renames or moves an entry. The new name must not exist, except as
-    /// another spelling of the same entry.
-    pub fn rename(&mut self, dir: FileId, name: &str, new_dir: FileId, new_name: &str) -> Result<()> {
-        self.operation(|w| w.rename_now(dir, name, new_dir, new_name))
+    /// Renames or moves an entry. Unless `replace` allows deleting a file that is
+    /// in the way, the new name may only exist as another spelling of the old one.
+    pub fn rename(&mut self, dir: FileId, name: &str, new_dir: FileId, new_name: &str, replace: bool) -> Result<()> {
+        self.require_space(0, true)?;
+        self.operation(|w| w.rename_now(dir, name, new_dir, new_name, replace))
     }
 
-    fn rename_now(&mut self, dir: FileId, name: &str, new_dir: FileId, new_name: &str) -> Result<()> {
+    fn rename_now(&mut self, dir: FileId, name: &str, new_dir: FileId, new_name: &str, replace: bool) -> Result<()> {
         self.check_name(new_name)?;
         self.directory(dir)?;
         self.directory(new_dir)?;
@@ -344,10 +498,12 @@ impl Writer {
         if entry.id < FIRST_USER_ID {
             return Err(Error::unsupported("renaming a system file"));
         }
-        if let Some(other) = self.find(new_dir, new_name)? {
-            if other.key != entry.key {
+        let in_the_way = self.find(new_dir, new_name)?.filter(|other| other.key != entry.key);
+        if let Some(other) = &in_the_way {
+            if !replace || other.kind == FileKind::Directory || entry.kind == FileKind::Directory {
                 return Err(Error::AlreadyExists);
             }
+            self.check_remove(new_dir, new_name)?;
         }
         // A directory must not end up inside itself.
         let mut above = new_dir;
@@ -369,6 +525,9 @@ impl Writer {
         }
         let old = self.files.get(&self.env, &entry.key)?.ok_or(Error::NotFound)?;
         let (added, kind) = (u64_at(&old, 8)?, u16_at(&old, 16)? & 0xF);
+        if in_the_way.is_some() {
+            self.remove_now(new_dir, new_name)?;
+        }
         self.unlink(dir, &entry.key)?;
         self.link(new_dir, new_name, entry.id, kind, if dir == new_dir { added } else { now() })?;
         put_u64(&mut inode, PARENT, new_dir);
@@ -378,13 +537,30 @@ impl Writer {
     }
 
     /// Makes all changes permanent as one step.
-    pub fn commit(mut self) -> Result<()> {
+    pub fn commit(self) -> Result<()> {
+        self.finish().map(drop)
+    }
+
+    /// Like [`Writer::commit`], and returns a writer for further changes.
+    pub(crate) fn commit_and_continue(self) -> Result<Self> {
+        let (dev, index, keep_times) = (self.env.container.dev.clone(), self.index, self.keep_times);
+        let trees = self.finish()?;
+        // Nothing cached by block may be kept, since freed blocks are used again.
+        let mut next = Self::open(Arc::new(Container::open(dev)?), index)?;
+        next.keep_times = keep_times;
+        // Except for the trees, whose current nodes we know.
+        for (tree, old) in [&mut next.files, &mut next.extents].into_iter().zip(trees) {
+            tree.adopt(old);
+        }
+        Ok(next)
+    }
+
+    fn finish(mut self) -> Result<[EditTree; 2]> {
         if self.broken {
             return Err(Error::unsupported("committing after a failed change"));
         }
-        let changed = self.files.is_dirty() || self.extents.is_dirty();
-        if !changed {
-            return Ok(());
+        if !self.is_dirty() {
+            return Ok([self.files, self.extents]);
         }
         let env = &mut self.env;
         self.files.commit(env, Some(&mut self.omap))?;
@@ -414,7 +590,8 @@ impl Writer {
         env.write_block(block, sb)?;
         map.put(env, &omap_key(self.volume_oid, env.xid), &omap_value(env.block_size, block))?;
         let map = replace_omap(env, &mut map, u64_at(&container.superblock, 160)?, false)?;
-        self.env.commit(map)
+        self.env.commit(map)?;
+        Ok([self.files, self.extents])
     }
 
     // ---- Names and directories ----
@@ -636,14 +813,20 @@ impl Writer {
         for (logical, block, len) in runs {
             self.add_extent(stream.id, logical, block, len)?;
         }
-        if self.files.get(&self.env, &key(stream.id, DSTREAM))?.is_none() {
-            self.files.put(&mut self.env, &key(stream.id, DSTREAM), &1u32.to_le_bytes())?;
-        }
-        self.update_stream(id, stream.size.max(end), data.len() as u64, holes)
+        self.ensure_stream(stream.id)?;
+        self.update_stream(id, stream.size.max(end), data.len() as u64, -(holes as i64))
     }
 
-    /// Records a new size. `filled` is how many bytes of holes went away.
-    fn update_stream(&mut self, id: u64, size: u64, written: u64, filled: u64) -> Result<()> {
+    fn ensure_stream(&mut self, stream: u64) -> Result<()> {
+        let k = key(stream, DSTREAM);
+        if self.files.get(&self.env, &k)?.is_none() {
+            self.files.put(&mut self.env, &k, &1u32.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Records a new size, and by how many bytes the file's holes grew.
+    fn update_stream(&mut self, id: u64, size: u64, written: u64, holes: i64) -> Result<()> {
         let mut inode = self.inode(id)?;
         let mut stream = field(&inode, FIELD_DSTREAM)?.unwrap_or_else(|| vec![0; 40]);
         slice(&stream, 0, 40)?;
@@ -651,18 +834,22 @@ impl Writer {
         put_u64(&mut stream, 0, size);
         put_u64(&mut stream, 8, size.next_multiple_of(self.env.block_size as u64));
         put_u64(&mut stream, 24, total);
-        let time = now();
-        put_u64(&mut inode, MODIFIED, time);
-        put_u64(&mut inode, CHANGED, time);
+        if !self.keep_times {
+            let time = now();
+            put_u64(&mut inode, MODIFIED, time);
+            put_u64(&mut inode, CHANGED, time);
+        }
         let generation = u32_at(&inode, GENERATION)?.wrapping_add(1);
         put_u32(&mut inode, GENERATION, generation);
-        let mut inode = with_field(&inode, FIELD_DSTREAM, FIELD_SYSTEM, Some(&stream))?;
-        if filled != 0 {
-            if let Some(sparse) = field(&inode, FIELD_SPARSE)? {
-                let left = u64_at(&sparse, 0)?.saturating_sub(filled);
-                inode = with_field(&inode, FIELD_SPARSE, FIELD_SYSTEM, Some(&left.to_le_bytes()))?;
-            }
+        if holes != 0 {
+            let before = field(&inode, FIELD_SPARSE)?.map_or(Ok(0), |f| u64_at(&f, 0))?;
+            let sparse = before.saturating_add_signed(holes);
+            let flags = u64_at(&inode, FLAGS)?;
+            put_u64(&mut inode, FLAGS, if sparse == 0 { flags & !FLAG_SPARSE } else { flags | FLAG_SPARSE });
+            let bytes = sparse.to_le_bytes();
+            inode = with_field(&inode, FIELD_SPARSE, FIELD_SPARSE_FLAGS, (sparse != 0).then_some(&bytes))?;
         }
+        let inode = with_field(&inode, FIELD_DSTREAM, FIELD_SYSTEM, Some(&stream))?;
         self.files.put(&mut self.env, &key(id, INODE), &inode)
     }
 

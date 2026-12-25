@@ -1,4 +1,4 @@
-//! Shows a [`vfs_core::FileSystem`] as a Windows drive, read-only.
+//! Shows a [`vfs_core::FileSystem`] as a Windows drive.
 //!
 //! [`view`] holds everything that does not depend on Windows and is tested on
 //! any platform; `winfsp` is the thin layer that hands it to WinFsp.

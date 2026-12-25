@@ -13,5 +13,5 @@ pub mod winname;
 pub use cache::BlockCache;
 pub use device::{BlockDevice, FileDevice, Slice};
 pub use error::{Error, Result};
-pub use fs::{DirEntry, FileHandle, FileId, FileKind, FileSystem, Metadata};
+pub use fs::{DirEntry, FileHandle, FileId, FileKind, FileSystem, Metadata, Times, WritableFileSystem};
 pub use gpt::{read_partitions, Partition};

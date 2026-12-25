@@ -6,7 +6,7 @@ mod common;
 
 use std::sync::Arc;
 
-use apfs_core::find_containers;
+use apfs_core::{find_containers, LiveVolume};
 use vfs_core::{Error, FileDevice};
 use vfs_mount::view::{
     Options, View, ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_NORMAL, ATTR_REPARSE_POINT, MAX_NAME, TAG_SYMLINK,
@@ -120,4 +120,53 @@ fn dot_files_are_hidden() {
     for e in v.list(&v.find(&wide("\\")).unwrap()).unwrap() {
         assert_eq!(e.info.attributes & ATTR_HIDDEN != 0, e.name[0] == b'.' as u16);
     }
+}
+
+#[test]
+fn changes() {
+    let copy = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("view-changes.dmg");
+    std::fs::copy(common::image(false).join("test.dmg"), &copy).unwrap();
+    let dev = Arc::new(FileDevice::open_image_for_writing(&copy).unwrap());
+    let container = Arc::new(find_containers(dev).unwrap().pop().unwrap());
+    let live = Arc::new(LiveVolume::open(container, 0, |e| panic!("{e}")).unwrap());
+    let options =
+        Options { fs_name: "APFS".into(), label: "x".into(), total_bytes: 0, free_bytes: 0, case_sensitive: false };
+    let v = View::writable(live, options);
+    let w = v.writer().unwrap();
+
+    let dir = v.create(&wide("\\Docs\\Yangi papka"), true).unwrap();
+    assert!(dir.is_dir());
+    assert_eq!(dir.path, "\\docs\\Yangi papka");
+    // Private-use characters stand for those Windows forbids.
+    let file = v.create(&wide("\\docs\\yangi PAPKA\\a\u{F03A}b.txt"), false).unwrap();
+    assert_eq!(file.path, "\\docs\\Yangi papka\\a\u{F03A}b.txt");
+    assert_eq!(v.fs.read_dir(dir.id).unwrap()[0].name, "a:b.txt");
+    let error = |r: vfs_core::Result<_>| r.map(|_: vfs_mount::view::Node| ()).unwrap_err();
+    assert!(matches!(error(v.create(&wide("\\docs\\YANGI papka"), false)), Error::AlreadyExists));
+    assert!(matches!(error(v.create(&wide("\\none\\x"), false)), Error::NotADirectory));
+    assert!(matches!(error(v.create(&wide("\\hello.txt\\x"), false)), Error::NotADirectory));
+
+    w.write(file.id, 0, b"salom").unwrap();
+    v.set_times(file.id, 0, 0, 132_223_104_000_000_000).unwrap();
+    let info = v.refresh(&file).unwrap();
+    assert_eq!((info.file_size, info.last_write_time), (5, 132_223_104_000_000_000));
+    assert_eq!(info.creation_time, file.info.creation_time);
+
+    assert!(matches!(v.check_remove(&wide("\\docs\\Yangi papka")), Err(Error::NotEmpty)));
+    let from = wide("\\docs\\Yangi papka\\A\u{F03A}B.TXT");
+    assert!(matches!(error(v.rename(&from, &wide("\\empty.txt"), false)), Error::AlreadyExists));
+    let moved = v.rename(&from, &wide("\\Empty.TXT"), true).unwrap();
+    assert_eq!((moved.id, &*moved.path, moved.info.file_size), (file.id, "\\Empty.TXT", 5));
+    // Only the spelling changes.
+    assert_eq!(v.rename(&wide("\\empty.txt"), &wide("\\bo\u{F03F}sh.txt"), false).unwrap().path, "\\bo\u{F03F}sh.txt");
+    assert_eq!(v.rename(&wide("\\BO\u{F03F}SH.txt"), &wide("\\Bo\u{F03F}sh.txt"), false).unwrap().id, file.id);
+    v.check_remove(&wide("\\docs\\Yangi papka")).unwrap();
+    v.remove(&wide("\\docs\\Yangi papka")).unwrap();
+    assert!(matches!(v.find(&wide("\\docs\\Yangi papka")), Err(Error::NotFound)));
+    let (total, free) = v.space().unwrap();
+    assert!(free > 0 && free < total);
+    drop(v);
+    std::fs::remove_file(copy).unwrap();
+
+    assert!(view(false).create(&wide("\\new"), false).is_err());
 }

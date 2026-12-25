@@ -5,7 +5,7 @@ use vfs_core::{read_partitions, BlockCache, BlockDevice, Error, Result, Slice};
 use crate::{
     btree::{Resolver, Tree},
     bytes::{slice, text, u32_at, u64_at},
-    volume::Volume,
+    volume::{Source, Volume},
 };
 
 /// 7C3457EF-0000-11AA-AA11-00306543ECAC in on-disk byte order.
@@ -152,7 +152,7 @@ impl Container {
             return Err(Error::unsupported("sealed system volumes"));
         }
         let omap_root = self.omap_tree(info.omap_oid)?;
-        Ok(Volume::new(self.clone(), info, Resolver::Omap { root: omap_root, xid: self.xid }))
+        Ok(Volume::new(self.clone(), info, Source::Disk(Resolver::Omap { root: omap_root, xid: self.xid })))
     }
 
     /// Reads file data directly, bypassing the metadata cache.

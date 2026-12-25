@@ -6,11 +6,13 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeSet, HashMap, HashSet},
+    ops::ControlFlow,
 };
 
 use vfs_core::{Error, Result};
 
 use crate::{
+    btree::Visit,
     bytes::{put_u16, put_u32, put_u64, slice, u16_at, u32_at, u64_at},
     txn::Env,
 };
@@ -59,6 +61,8 @@ pub struct EditTree {
     fresh: HashSet<u64>,
     /// Virtual nodes that existed before and are gone now.
     removed: BTreeSet<u64>,
+    /// About how many nodes the next commit has to write.
+    changed: usize,
 }
 
 impl EditTree {
@@ -91,11 +95,58 @@ impl EditTree {
             nodes: HashMap::new(),
             fresh: HashSet::new(),
             removed: BTreeSet::new(),
+            changed: 0,
         })
     }
 
     pub fn is_dirty(&self) -> bool {
         !self.fresh.is_empty() || !self.removed.is_empty() || self.nodes.values().any(|n| n.dirty)
+    }
+
+    pub fn changed_nodes(&self) -> usize {
+        self.changed
+    }
+
+    /// Takes over the decoded nodes of the same tree from before a commit.
+    pub fn adopt(&mut self, old: EditTree) {
+        if old.root == self.root && !old.nodes.values().any(|n| n.dirty) {
+            self.nodes = old.nodes;
+        }
+    }
+
+    /// Visits entries in order, from the first that `position` does not call `Less`.
+    pub fn scan(&mut self, env: &Env, position: &dyn Fn(&[u8]) -> Ordering, visit: &mut Visit<'_>) -> Result<()> {
+        self.scan_from(env, self.root, position, visit).map(drop)
+    }
+
+    fn scan_from(
+        &mut self,
+        env: &Env,
+        id: u64,
+        position: &dyn Fn(&[u8]) -> Ordering,
+        visit: &mut Visit<'_>,
+    ) -> Result<ControlFlow<()>> {
+        self.load(env, id)?;
+        let node = &self.nodes[&id];
+        let at = node.entries.partition_point(|(k, _)| position(k) == Ordering::Less);
+        if node.level == 0 {
+            for (k, v) in &node.entries[at..] {
+                if visit(k, v)?.is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+            return Ok(ControlFlow::Continue(()));
+        }
+        let level = node.level;
+        let first = at.saturating_sub(1);
+        let children: Vec<u64> = node.entries[first..].iter().map(|(_, v)| u64_at(v, 0)).collect::<Result<_>>()?;
+        for child in children {
+            self.check_child(env, level, child)?;
+            if self.scan_from(env, child, position, visit)?.is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
     }
 
     fn load(&mut self, env: &Env, id: u64) -> Result<&mut Node> {
@@ -297,7 +348,8 @@ impl EditTree {
     fn touch(&mut self, env: &mut Env, id: u64) -> Result<u64> {
         self.load(env, id)?;
         if self.kind != Kind::Physical || self.fresh.contains(&id) {
-            self.nodes.get_mut(&id).unwrap().dirty = true;
+            let node = self.nodes.get_mut(&id).unwrap();
+            self.changed += !std::mem::replace(&mut node.dirty, true) as usize;
             return Ok(id);
         }
         let new = self.new_id(env)?;
@@ -316,6 +368,7 @@ impl EditTree {
             Kind::Physical => env.alloc_metadata(self.in_volume)?,
             Kind::Virtual { .. } => env.new_oid(),
         };
+        self.changed += 1;
         self.fresh.insert(id);
         Ok(id)
     }

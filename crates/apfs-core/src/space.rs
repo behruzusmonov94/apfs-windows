@@ -276,9 +276,16 @@ impl Space {
         self.changed_chunks >= MAX_CHANGED_CHUNKS || self.queues[MAIN].len() >= self.inherited + MAX_QUEUED
     }
 
-    /// Allocates a run of up to `want` blocks. File data must leave a reserve.
+    /// Whether `blocks` are free besides the reserve. Changes that free space
+    /// may use most of the reserve, or a full disk could never be cleaned up.
+    pub fn has_room(&self, blocks: u64, frees_space: bool) -> bool {
+        self.free >= blocks.saturating_add(if frees_space { RESERVE / 4 } else { RESERVE })
+    }
+
+    /// Allocates a run of up to `want` blocks. Callers check `has_room` before an
+    /// operation; this only keeps file data from taking what a commit needs.
     pub fn alloc(&mut self, c: &Container, want: u64, for_data: bool) -> Result<(u64, u64)> {
-        if self.free < want.saturating_add(if for_data { RESERVE } else { 0 }) {
+        if self.free < want.saturating_add(if for_data { RESERVE / 8 } else { 0 }) {
             return Err(Error::NoSpace);
         }
         // Look for a good run from the cursor on, then settle for anything.

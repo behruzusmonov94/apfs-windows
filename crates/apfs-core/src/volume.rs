@@ -8,6 +8,7 @@ use crate::{
     compress,
     container::{Container, VolumeInfo, INCOMPAT_CASE_INSENSITIVE, INCOMPAT_NORMALIZATION_INSENSITIVE},
     file::{Extent, Stream},
+    live::Shared,
     name::NameRules,
 };
 
@@ -27,9 +28,17 @@ const MAX_SMALL_XATTR: u64 = 1 << 20;
 pub struct Volume {
     container: Arc<Container>,
     info: VolumeInfo,
-    resolver: Resolver,
+    source: Source,
     rules: NameRules,
     hashed_names: bool,
+}
+
+/// Where a volume's records come from.
+pub(crate) enum Source {
+    /// The last checkpoint on disk.
+    Disk(Resolver),
+    /// A volume that is being changed.
+    Live(Arc<Shared>),
 }
 
 struct Inode {
@@ -58,10 +67,10 @@ fn key_head(key: &[u8]) -> Option<(u64, u8)> {
 }
 
 impl Volume {
-    pub(crate) fn new(container: Arc<Container>, info: VolumeInfo, resolver: Resolver) -> Self {
+    pub(crate) fn new(container: Arc<Container>, info: VolumeInfo, source: Source) -> Self {
         let fold_case = info.incompat & INCOMPAT_CASE_INSENSITIVE != 0;
         let hashed_names = info.incompat & (INCOMPAT_CASE_INSENSITIVE | INCOMPAT_NORMALIZATION_INSENSITIVE) != 0;
-        Self { container, info, resolver, rules: NameRules { fold_case }, hashed_names }
+        Self { container, info, source, rules: NameRules { fold_case }, hashed_names }
     }
 
     pub fn info(&self) -> &VolumeInfo {
@@ -83,13 +92,17 @@ impl Volume {
             Some(head) => head.cmp(&wanted).then_with(|| skip(k)),
             None => Ordering::Less,
         };
-        Tree::new(&self.container, self.info.root_tree_oid, self.resolver).scan(&cmp, &mut |k, v| {
+        let visit: &mut Visit<'_> = &mut |k, v| {
             if key_head(k) == Some(wanted) {
                 visit(k, v)
             } else {
                 Ok(ControlFlow::Break(()))
             }
-        })
+        };
+        match &self.source {
+            Source::Disk(resolver) => Tree::new(&self.container, self.info.root_tree_oid, *resolver).scan(&cmp, visit),
+            Source::Live(shared) => shared.scan(&cmp, visit),
+        }
     }
 
     fn inode(&self, id: u64) -> Result<Inode> {
@@ -253,6 +266,9 @@ impl FileSystem for Volume {
                     None => Err(Error::corrupt("compressed file has no data")),
                 });
             }
+        }
+        if let Source::Live(shared) = &self.source {
+            return Ok(Box::new(shared.open(id)));
         }
         Ok(Box::new(self.stream(inode.private_id, inode.size)?))
     }

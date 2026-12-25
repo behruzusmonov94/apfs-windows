@@ -1,9 +1,12 @@
 //! A filesystem as Windows programs expect to see it: backslash paths, UTF-16
 //! names, Windows attributes, times and symbolic links.
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-use vfs_core::{winname, Error, FileId, FileKind, FileSystem, Metadata, Result};
+use vfs_core::{winname, DirEntry, Error, FileId, FileKind, FileSystem, Metadata, Result, Times, WritableFileSystem};
 
 pub const ATTR_HIDDEN: u32 = 0x2;
 pub const ATTR_DIRECTORY: u32 = 0x10;
@@ -70,12 +73,85 @@ pub struct Entry {
 
 pub struct View {
     pub fs: Arc<dyn FileSystem>,
+    /// The same filesystem, if it may be changed.
+    writer: Option<Arc<dyn WritableFileSystem>>,
     pub options: Options,
 }
 
 impl View {
     pub fn new(fs: Arc<dyn FileSystem>, options: Options) -> Self {
-        Self { fs, options }
+        Self { fs, writer: None, options }
+    }
+
+    pub fn writable(fs: Arc<dyn WritableFileSystem>, options: Options) -> Self {
+        Self { fs: fs.clone(), writer: Some(fs), options }
+    }
+
+    pub fn writer(&self) -> Option<&dyn WritableFileSystem> {
+        self.writer.as_deref()
+    }
+
+    /// Total and free bytes.
+    pub fn space(&self) -> Result<(u64, u64)> {
+        self.writer().map_or(Ok((self.options.total_bytes, self.options.free_bytes)), |w| w.space())
+    }
+
+    /// Current properties of a file found earlier.
+    pub fn refresh(&self, node: &Node) -> Result<FileInfo> {
+        Ok(self.info(name_of(&node.path), &self.fs.metadata(node.id)?, &node.ancestors))
+    }
+
+    fn change(&self) -> Result<&dyn WritableFileSystem> {
+        self.writer().ok_or_else(|| Error::unsupported("changing a read-only drive"))
+    }
+
+    /// Splits a path into its existing directory and the last name.
+    fn parent(&self, path: &[u16]) -> Result<(Node, String)> {
+        let at = path.iter().rposition(|&c| c == b'\\' as u16).ok_or(Error::NotFound)?;
+        let dir = match self.find(&path[..at]) {
+            Err(Error::NotFound) => return Err(Error::NotADirectory),
+            other => other?,
+        };
+        if !dir.is_dir() {
+            return Err(Error::NotADirectory);
+        }
+        let name = String::from_utf16(&path[at + 1..]).map_err(|_| Error::unsupported("invalid Unicode in a name"))?;
+        Ok((dir, name))
+    }
+
+    pub fn create(&self, path: &[u16], is_dir: bool) -> Result<Node> {
+        let (dir, name) = self.parent(path)?;
+        if self.entry(&dir, &name).is_ok() {
+            return Err(Error::AlreadyExists);
+        }
+        self.change()?.create(dir.id, &winname::decode(&name), is_dir)?;
+        self.child(&dir, &name)
+    }
+
+    /// Whether [`View::remove`] would work.
+    pub fn check_remove(&self, path: &[u16]) -> Result<()> {
+        let (dir, name) = self.parent(path)?;
+        self.change()?.check_remove(dir.id, &self.entry(&dir, &name)?.name)
+    }
+
+    pub fn remove(&self, path: &[u16]) -> Result<()> {
+        let (dir, name) = self.parent(path)?;
+        self.change()?.remove(dir.id, &self.entry(&dir, &name)?.name)
+    }
+
+    /// Renames or moves; returns where the file is now.
+    pub fn rename(&self, from: &[u16], to: &[u16], replace: bool) -> Result<Node> {
+        let ((dir, name), (new_dir, new_name)) = (self.parent(from)?, self.parent(to)?);
+        let old = self.entry(&dir, &name)?.name;
+        self.change()?.rename(dir.id, &old, new_dir.id, &winname::decode(&new_name), replace)?;
+        self.child(&new_dir, &new_name)
+    }
+
+    /// Sets the Windows times that are not zero.
+    pub fn set_times(&self, id: FileId, created: u64, accessed: u64, modified: u64) -> Result<()> {
+        let time = |t: u64| (t != 0).then(|| unix_time(t));
+        let times = Times { created: time(created), accessed: time(accessed), modified: time(modified) };
+        self.change()?.set_times(id, times)
     }
 
     /// Finds `\dir\file`. A missing last component is `NotFound`; a problem
@@ -102,14 +178,18 @@ impl View {
         Ok(node)
     }
 
+    fn entry(&self, dir: &Node, name: &str) -> Result<DirEntry> {
+        let decoded = winname::decode(name);
+        match self.fs.lookup(dir.id, &decoded) {
+            // The name on disk may really contain a private-use character.
+            Err(Error::NotFound) if decoded != name => self.fs.lookup(dir.id, name),
+            other => other,
+        }
+    }
+
     /// Finds one entry of a directory by its Windows name.
     pub fn child(&self, dir: &Node, name: &str) -> Result<Node> {
-        let decoded = winname::decode(name);
-        let entry = match self.fs.lookup(dir.id, &decoded) {
-            // The name on disk may really contain a private-use character.
-            Err(Error::NotFound) if decoded != name => self.fs.lookup(dir.id, name)?,
-            other => other?,
-        };
+        let entry = self.entry(dir, name)?;
         let mut ancestors = dir.ancestors.clone();
         ancestors.push(dir.id);
         let info = self.info(&entry.name, &self.fs.metadata(entry.id)?, &ancestors);
@@ -265,9 +345,25 @@ impl View {
     }
 }
 
+fn name_of(path: &str) -> &str {
+    path.rsplit('\\').next().unwrap_or("")
+}
+
+const EPOCH_1970: u64 = 116_444_736_000_000_000;
+
+/// The reverse of [`file_time`].
+fn unix_time(t: u64) -> i64 {
+    (t as i64).saturating_sub(EPOCH_1970 as i64).saturating_mul(100)
+}
+
+pub fn file_time_now() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    file_time(now.as_nanos() as i64)
+}
+
 /// Unix nanoseconds to 100 ns units since 1601.
 fn file_time(ns: i64) -> u64 {
-    (ns.div_euclid(100) + 116_444_736_000_000_000).max(0) as u64
+    (ns.div_euclid(100) + EPOCH_1970 as i64).max(0) as u64
 }
 
 #[cfg(test)]
@@ -278,6 +374,7 @@ mod tests {
     fn times() {
         assert_eq!(file_time(0), 116_444_736_000_000_000);
         assert_eq!(file_time(1_000_000_000), 116_444_736_010_000_000);
+        assert_eq!(unix_time(file_time(1_234_567_890_123_456_700)), 1_234_567_890_123_456_700);
         assert_eq!(file_time(i64::MIN), 116_444_736_000_000_000 - 92_233_720_368_547_759);
     }
 }

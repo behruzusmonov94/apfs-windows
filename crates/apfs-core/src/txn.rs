@@ -97,6 +97,10 @@ impl Env {
         self.next_oid - 1
     }
 
+    pub fn has_room(&self, blocks: u64, frees_space: bool) -> bool {
+        self.space.has_room(blocks, frees_space)
+    }
+
     pub fn alloc_metadata(&mut self, in_volume: bool) -> Result<u64> {
         let (block, _) = self.space.alloc(&self.container, 1, false)?;
         self.changes += 1;

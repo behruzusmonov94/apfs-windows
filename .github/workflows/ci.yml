@@ -110,12 +110,38 @@ jobs:
           $file.Close()
           Move-Item $vhd written-disk.dmg
           exit 0
+      - name: Use an image and an attached disk as writable drives
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PYTHONUTF8 = 1
+          $apfs = "$PWD\target\release\apfs.exe"
+          $dir = (Get-ChildItem images -Directory -Filter 'false-*' | Select-Object -First 1).FullName
+          Copy-Item crates source -Recurse
+          Copy-Item "$dir\test.dmg" live.dmg
+          python scripts\check-writing.py $apfs live.dmg source live.txt 32
+
+          $vhd = "$PWD\live.vhd"
+          python scripts\make-vhd.py images\empty\empty.dmg $vhd
+          Mount-DiskImage $vhd | Out-Null
+          $number = (Get-DiskImage $vhd).Number
+          python scripts\check-writing.py $apfs "\\.\PhysicalDrive$number" source live-disk.txt 400 --real-disk
+          Dismount-DiskImage $vhd | Out-Null
+          $file = [IO.File]::OpenWrite($vhd)
+          $file.SetLength($file.Length - 512)
+          $file.Close()
+          Move-Item $vhd live-disk.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: written
           path: |
             written.dmg
             written-disk.dmg
+            live.dmg
+            live.txt
+            live-disk.dmg
+            live-disk.txt
           retention-days: 1
       # Everything needed to try a real disk.
       - uses: actions/upload-artifact@v4
@@ -147,3 +173,15 @@ jobs:
         run: |
           hdiutil attach written-disk.dmg -nobrowse
           scripts/check-disk.sh /Volumes/Empty
+      - name: Check what was written through the drives
+        run: |
+          mkdir mnt-live mnt-live-disk
+          for name in live live-disk; do
+            part=$(hdiutil attach $name.dmg -readonly -nomount | awk '/Apple_APFS/ {print $1; exit}')
+            /sbin/fsck_apfs -n -W "$part"
+            hdiutil detach "$part"
+            hdiutil attach $name.dmg -readonly -nobrowse -mountpoint mnt-$name
+            (cd mnt-$name && shasum -a 256 --quiet -c "../$name.txt")
+            found=$(find mnt-$name/windows -type f ! -name last.txt | wc -l)
+            test "$found" -eq "$(grep -vc 'windows/last.txt$' $name.txt)"
+          done

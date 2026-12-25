@@ -8,13 +8,18 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use apfs_core::{Container, Volume, Writer};
-use vfs_core::{read_partitions, BlockDevice, Error, FileDevice, FileKind, FileSystem, Result, Slice};
+use apfs_core::{Container, LiveVolume, Volume, Writer};
+use vfs_core::{
+    read_partitions, BlockDevice, Error, FileDevice, FileKind, FileSystem, Result, Slice, Times, WritableFileSystem,
+};
 
 /// Contents of a volume by path; `None` marks a directory.
 type Model = BTreeMap<String, Option<Vec<u8>>>;
@@ -123,6 +128,8 @@ fn resolve(w: &mut Writer, path: &str) -> u64 {
     path.split('/').filter(|p| !p.is_empty()).fold(w.root(), |dir, name| w.lookup(dir, name).unwrap())
 }
 
+/// Files of the test image that are large but take little space.
+const TEST_FILES: [&str; 3] = ["/big.bin", "/clone.bin", "/sparse.bin"];
 const HARD_LINKS: [&str; 2] = ["/hello.txt", "/hard.txt"];
 
 /// Applies one random change to both the writer and the model.
@@ -149,7 +156,13 @@ fn random_step(rng: &mut Rng, w: &mut Writer, model: &mut Model) {
             let dir = resolve(w, dir);
             let id = w.create_file(dir, name).unwrap();
             assert!(matches!(w.create_file(dir, name), Err(Error::AlreadyExists)));
-            let len = [0, 1, 4095, 4096, 4097, 100_000, 3_000_000][rng.below(7)];
+            // Large files stop once these random ones could fill the small test disk.
+            let used: usize = model
+                .iter()
+                .filter(|(p, _)| !TEST_FILES.contains(&p.as_str()))
+                .map(|(_, d)| d.as_ref().map_or(0, Vec::len))
+                .sum();
+            let len = [0, 1, 4095, 4096, 4097, 100_000, 3_000_000][rng.below(if used < 40 << 20 { 7 } else { 5 })];
             let data = rng.bytes(len);
             w.write(id, 0, &data).unwrap();
             model.insert(path, Some(data));
@@ -166,7 +179,7 @@ fn random_step(rng: &mut Rng, w: &mut Writer, model: &mut Model) {
         }
         5..=6 => {
             // Overwrite or extend anywhere, clones and sparse files included.
-            let special = ["/big.bin", "/clone.bin", "/sparse.bin"].map(String::from);
+            let special = TEST_FILES.map(String::from);
             let path = match rng.below(3) {
                 0 if special.iter().any(|s| model.contains_key(s)) => {
                     special.iter().filter(|s| model.contains_key(*s)).nth(rng.below(1)).unwrap().clone()
@@ -226,7 +239,7 @@ fn random_step(rng: &mut Rng, w: &mut Writer, model: &mut Model) {
             let ((dir, name), (new_dir, new_name)) = (split(&from), split(&to));
             let (dir, new_dir_id) = (resolve(w, dir), resolve(w, new_dir));
             let inside = format!("{to}/").starts_with(&format!("{from}/"));
-            match w.rename(dir, name, new_dir_id, new_name) {
+            match w.rename(dir, name, new_dir_id, new_name, false) {
                 Err(Error::AlreadyExists) => assert!(model.contains_key(&to)),
                 Err(Error::Unsupported(_)) => assert!(inside || HARD_LINKS.contains(&&*from), "{from} -> {to}"),
                 other => {
@@ -498,7 +511,8 @@ fn alternate_with_macos(case_sensitive: bool) {
         let mount = Mount::new(&path);
         // While macOS has the image mounted, writing to it must be impossible.
         assert!(FileDevice::open_image_for_writing(&path).is_err());
-        for (p, content) in &model {
+        // macOS clears out its own event log whenever it mounts a volume.
+        for (p, content) in model.iter().filter(|(p, _)| !p.starts_with("/.fseventsd")) {
             // macOS shows the colon of an APFS name as it is on this level.
             let at = PathBuf::from(format!("{}{p}", mount.0.display()));
             match content {
@@ -543,13 +557,13 @@ fn failed_changes_cannot_be_committed() {
     let path = container_file(true, "failed");
     let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_image_for_writing(&path).unwrap());
     let before = model_of(&dev);
+    // Too large for the disk: refused before anything is changed.
     let mut w = writer(&dev);
     let root = w.root();
     let id = w.create_file(root, "too-big").unwrap();
-    // Larger than the disk: fails only after some of it was written.
     assert!(matches!(w.write(id, 0, &vec![1; 250 << 20]), Err(Error::NoSpace)));
-    assert!(w.create_file(root, "another").is_err());
-    assert!(w.commit().is_err());
+    w.remove(root, "too-big").unwrap();
+    w.commit().unwrap();
     assert_same(&model_of(&dev), &before);
 
     // Opened for reading, nothing can be written at all.
@@ -557,6 +571,13 @@ fn failed_changes_cannot_be_committed() {
     let mut w = writer(&dev);
     w.create_dir(root, "d").unwrap();
     assert!(w.commit().is_err());
+    let mut w = writer(&dev);
+    let id = w.create_file(root, "f").unwrap();
+    // This fails half-way, so the writer must not be used any more.
+    assert!(w.write(id, 0, &[1; 100]).is_err());
+    assert!(matches!(w.create_file(root, "g"), Err(Error::Unsupported(_))));
+    assert!(matches!(w.commit(), Err(Error::Unsupported(_))));
+    assert_same(&model_of(&dev), &before);
     fsck(&path).unwrap();
     fs::remove_file(path).unwrap();
 }
@@ -606,7 +627,7 @@ fn change_everything(dev: Arc<dyn BlockDevice>) -> Result<()> {
             w.lookup(root, "clone.bin").and_then(|id| w.write(id, 1 << 20, &[2; 50_000])),
             w.lookup(root, "sparse.bin").and_then(|id| w.truncate(id, 100_000)),
             w.lookup(root, "many").and_then(|dir| w.remove(dir, &format!("f{}.txt", round + 1500))),
-            w.lookup(root, "docs").and_then(|dir| w.rename(root, "big.bin", dir, &format!("b{round}"))),
+            w.lookup(root, "docs").and_then(|dir| w.rename(root, "big.bin", dir, &format!("b{round}"), false)),
             w.remove(root, "empty.txt"),
         ];
         drop(results);
@@ -655,5 +676,263 @@ fn damaged_images_do_not_panic_the_writer() {
         workers.into_iter().map(|w| w.join().expect("worker failed")).sum()
     });
     println!("{rounds} damaged images");
+    fs::remove_file(path).unwrap();
+}
+
+/// One of several users of the same live volume, in a directory of its own.
+fn live_user(vol: &LiveVolume, seed: u64, time: Duration) -> Model {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let top = format!("/user{seed}");
+    let mut dirs = vec![(top.clone(), vol.create(vol.root(), &top[1..], true).unwrap())];
+    let mut files: BTreeMap<String, (u64, Vec<u8>)> = BTreeMap::new();
+    let start = Instant::now();
+    let mut n = 0;
+    while start.elapsed() < time {
+        n += 1;
+        let (dir, dir_id) = dirs[rng.below(dirs.len())].clone();
+        let picked = (!files.is_empty()).then(|| files.keys().nth(rng.below(files.len())).unwrap().clone());
+        match (rng.below(12), picked) {
+            (0..=2, _) | (_, None) if files.len() < 25 => {
+                let path = format!("{dir}/f{n}");
+                files.insert(path.clone(), (vol.create(dir_id, split(&path).1, false).unwrap(), Vec::new()));
+            }
+            (3, _) if dirs.len() < 20 => {
+                let path = format!("{dir}/d{n}");
+                dirs.push((path.clone(), vol.create(dir_id, split(&path).1, true).unwrap()));
+            }
+            (3..=6, Some(p)) => {
+                // Like Windows copying a file: set the size, then fill it out of order.
+                let (id, content) = files.get_mut(&p).unwrap();
+                let size = rng.below(600_000);
+                vol.set_size(*id, size as u64).unwrap();
+                content.resize(size, 0);
+                for _ in 0..rng.below(6) {
+                    let at = rng.below(size + 1);
+                    let len = rng.below(200_000);
+                    let data = rng.bytes(len);
+                    vol.write(*id, at as u64, &data).unwrap();
+                    content.resize(content.len().max(at + data.len()), 0);
+                    content[at..at + data.len()].copy_from_slice(&data);
+                }
+            }
+            (7, Some(p)) => {
+                let id = dirs.iter().find(|d| d.0 == split(&p).0).unwrap().1;
+                vol.remove(id, split(&p).1).unwrap();
+                files.remove(&p);
+            }
+            (8, Some(p)) => {
+                // Move, sometimes over an existing file.
+                let to = if rng.below(2) == 0 {
+                    files.keys().nth(rng.below(files.len())).unwrap().clone()
+                } else {
+                    format!("{dir}/m{n}")
+                };
+                let id = |p: &str| dirs.iter().find(|d| d.0 == split(p).0).unwrap().1;
+                if to != p && files.contains_key(&to) {
+                    let result = vol.rename(id(&p), split(&p).1, id(&to), split(&to).1, false);
+                    assert!(matches!(result, Err(Error::AlreadyExists)));
+                }
+                vol.rename(id(&p), split(&p).1, id(&to), split(&to).1, true).unwrap();
+                let moved = files.remove(&p).unwrap();
+                files.insert(to, moved);
+            }
+            (9, _) if rng.below(20) == 0 => vol.sync().unwrap(),
+            (_, Some(p)) => {
+                let (id, content) = &files[&p];
+                let file = vol.open(*id).unwrap();
+                assert_eq!(file.size() as usize, content.len());
+                let at = rng.below(content.len() + 10);
+                let mut buf = vec![7; rng.below(300_000)];
+                let got = file.read_at(&mut buf, at as u64).unwrap();
+                assert!(buf[..got] == content[at.min(content.len())..(at + buf.len()).min(content.len())], "{p}");
+            }
+            (_, None) => {}
+        }
+    }
+    println!("{n} operations by user {seed}");
+    let dirs = dirs.into_iter().map(|(p, _)| (p, None));
+    dirs.chain(files.into_iter().map(|(p, (_, content))| (p, Some(content)))).collect()
+}
+
+#[test]
+fn live_volume_with_several_users() {
+    let path = container_file(false, "live");
+    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_image_for_writing(&path).unwrap());
+    let mut expected = model_of(&dev);
+    let live = LiveVolume::open(open(dev.clone()), 0, |e| panic!("{e}")).unwrap();
+    let models = thread::scope(|s| {
+        let live = &live;
+        let users: Vec<_> = seeds().map(|n| s.spawn(move || live_user(live, n, Duration::from_secs(8)))).collect();
+        users.into_iter().map(|u| u.join().expect("user failed")).collect::<Vec<_>>()
+    });
+    models.into_iter().for_each(|m| expected.extend(m));
+    let space = live.space().unwrap();
+    drop(live); // commits
+    fsck(&path).unwrap();
+    assert_same(&model_of(&dev), &expected);
+    // The commit itself may add or free a few tree nodes.
+    let after = open(dev.clone()).open_volume(0).unwrap().space().unwrap();
+    assert!(after.0 == space.0 && after.1.abs_diff(space.1) < 64 * 4096, "{space:?} {after:?}");
+    drop(dev);
+    let mount = Mount::new(&path);
+    for (p, content) in expected.iter().filter(|(p, _)| !p.starts_with("/.fseventsd")) {
+        if let Some(data) = content {
+            assert!(fs::read(format!("{}{p}", mount.0.display())).unwrap() == *data, "{p}");
+        }
+    }
+    drop(mount);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn live_volume_survives_a_full_disk() {
+    let path = container_file(true, "live-full");
+    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_image_for_writing(&path).unwrap());
+    let live = LiveVolume::open(open(dev.clone()), 0, |e| panic!("{e}")).unwrap();
+    let root = live.root();
+    for round in 0..3 {
+        let id = live.create(root, "big", false).unwrap();
+        let data = vec![round as u8 + 1; 1 << 20];
+        let mut written = 0;
+        let error = loop {
+            match live.write(id, written, &data) {
+                Ok(()) => written += data.len() as u64,
+                Err(e) => break e,
+            }
+        };
+        assert!(matches!(error, Error::NoSpace), "{error}");
+        assert!(written > 100 << 20, "{written}");
+        // What was accepted is still there, and deleting makes room again.
+        let mut last = vec![0; data.len()];
+        live.open(id).unwrap().read_at(&mut last, written - data.len() as u64).unwrap();
+        assert!(last == data);
+        // Fill the rest with small files. Then everything that makes room must work.
+        let dir = live.create(root, "small", true).unwrap();
+        let mut names = Vec::new();
+        loop {
+            let name = format!("a rather long name, to need more room in the tree {}", names.len());
+            match live.create(dir, &name, false).and_then(|id| live.write(id, 0, &[1; 5000])) {
+                Ok(()) => names.push(name),
+                Err(Error::NoSpace) => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        live.sync().unwrap();
+        fsck(&path).unwrap();
+        for (i, name) in names.iter().enumerate() {
+            let id = live.lookup(dir, name).unwrap().id;
+            live.set_times(id, Times { modified: Some(1), ..Default::default() }).unwrap();
+            live.set_size(id, 10).unwrap();
+            live.rename(dir, name, dir, &format!("{i}"), false).unwrap();
+        }
+        fsck_after_sync(&live, &path);
+        live.remove(root, "big").unwrap();
+        for e in live.read_dir(dir).unwrap() {
+            live.remove(dir, &e.name).unwrap();
+        }
+        live.remove(root, "small").unwrap();
+    }
+    drop(live);
+    fsck(&path).unwrap();
+    fs::remove_file(path).unwrap();
+}
+
+fn fsck_after_sync(live: &LiveVolume, path: &Path) {
+    live.sync().unwrap();
+    fsck(path).unwrap();
+}
+
+#[test]
+fn live_volume_replaces_large_files() {
+    let path = container_file(false, "live-replace");
+    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_image_for_writing(&path).unwrap());
+    let before = model_of(&dev);
+    let live = LiveVolume::open(open(dev.clone()), 0, |e| panic!("{e}")).unwrap();
+    let root = live.root();
+    let old = live.create(root, "movie", false).unwrap();
+    live.write(old, 0, &vec![1; 40 << 20]).unwrap();
+    // Mostly a hole, as when Windows sets the size of a copy first.
+    live.set_size(old, 3 << 30).unwrap();
+    live.write(old, (3 << 30) - 10, &[2; 10]).unwrap();
+    let new = live.create(root, "new", false).unwrap();
+    live.write(new, 0, b"new").unwrap();
+    fsck_after_sync(&live, &path);
+
+    // A file with hard links cannot be renamed; then the old file must stay.
+    assert!(live.rename(root, HARD_LINKS[0].trim_matches('/'), root, "movie", true).is_err());
+    assert_eq!(live.lookup(root, "movie").unwrap().id, old);
+    let dir = live.create(root, "dir", true).unwrap();
+    assert!(matches!(live.rename(root, "dir", root, "movie", true), Err(Error::AlreadyExists)));
+    live.remove(root, "dir").unwrap();
+    assert!(live.metadata(dir).is_err());
+
+    live.rename(root, "movie", root, "MOVIE", true).unwrap();
+    live.rename(root, "new", root, "movie", true).unwrap();
+    assert_eq!(live.lookup(root, "Movie").unwrap().id, new);
+    assert!(live.metadata(old).is_err());
+    drop(live);
+    fsck(&path).unwrap();
+    let mut expected = before;
+    expected.insert("/movie".into(), Some(b"new".to_vec()));
+    assert_same(&model_of(&dev), &expected);
+    fs::remove_file(path).unwrap();
+}
+
+/// A disk that stops accepting writes, like one with a loose cable.
+struct Failing {
+    dev: Arc<dyn BlockDevice>,
+    broken: AtomicBool,
+}
+
+impl BlockDevice for Failing {
+    fn size(&self) -> u64 {
+        self.dev.size()
+    }
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        self.dev.read_at(buf, offset)
+    }
+    fn write_at(&self, data: &[u8], offset: u64) -> Result<()> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("cable fell out").into());
+        }
+        self.dev.write_at(data, offset)
+    }
+    fn flush(&self) -> Result<()> {
+        self.dev.flush()
+    }
+}
+
+#[test]
+fn live_volume_goes_back_when_the_disk_fails() {
+    let path = container_file(false, "live-failing");
+    // Fails while writing data, or only at the commit in the background.
+    for during_commit in [false, true] {
+        let file: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_image_for_writing(&path).unwrap());
+        let dev = Arc::new(Failing { dev: file.clone(), broken: AtomicBool::new(false) });
+        let (tell, told) = std::sync::mpsc::channel();
+        let live = LiveVolume::open(open(dev.clone()), 0, move |e| tell.send(e.to_string()).unwrap()).unwrap();
+        let root = live.root();
+        let name = format!("kept{during_commit}");
+        let id = live.create(root, &name, false).unwrap();
+        live.write(id, 0, b"safe").unwrap();
+        live.sync().unwrap();
+        let expected = model_of(&file);
+        if during_commit {
+            live.write(id, 0, b"lost").unwrap();
+            dev.broken.store(true, Ordering::SeqCst);
+        } else {
+            dev.broken.store(true, Ordering::SeqCst);
+            assert!(live.write(id, 0, b"lost").is_err());
+        }
+        let message = told.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(message.contains("cable fell out"), "{message}");
+        assert!(live.create(root, "more", false).is_err() && live.sync().is_err());
+        let mut buf = [0; 10];
+        assert_eq!(live.open(id).unwrap().read_at(&mut buf, 0).unwrap(), 4);
+        assert_eq!(&buf[..4], b"safe");
+        drop(live);
+        fsck(&path).unwrap();
+        assert_same(&model_of(&file), &expected);
+    }
     fs::remove_file(path).unwrap();
 }

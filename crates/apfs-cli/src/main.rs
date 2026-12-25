@@ -101,14 +101,17 @@ enum Command {
     /// Find connected disks that contain APFS volumes (run as Administrator)
     #[cfg(windows)]
     Disks,
-    /// Open a volume as a read-only drive until Ctrl+C is pressed
+    /// Open a volume as a drive until Ctrl+C is pressed
     #[cfg(windows)]
     #[command(after_help = vfs_mount::WINFSP_NOTICE)]
     Mount {
         #[command(flatten)]
-        source: Source,
+        target: Target,
         /// Drive letter, e.g. E: [default: first free letter from E:]
         drive: Option<String>,
+        /// Allow changes too, not only reading (experimental); needs --real-disk for disks
+        #[arg(long)]
+        write: bool,
     },
 }
 
@@ -206,7 +209,7 @@ fn run(command: Command) -> Result<bool> {
         #[cfg(windows)]
         Command::Disks => mount::disks(&mut out)?,
         #[cfg(windows)]
-        Command::Mount { source, drive } => mount::run(open_volume(&source)?, drive)?,
+        Command::Mount { target, drive, write } => mount::run(&target, drive, write)?,
     }
     out.flush()?;
     Ok(true)

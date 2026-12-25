@@ -1,6 +1,6 @@
 [package]
 name = "vfs-mount"
-description = "Mounts any vfs-core filesystem as a Windows drive through WinFsp (read-only)"
+description = "Mounts any vfs-core filesystem as a Windows drive through WinFsp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

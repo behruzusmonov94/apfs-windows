@@ -7,10 +7,16 @@ use std::{
     time::Duration,
 };
 
-use apfs_core::{find_containers, Volume};
-use vfs_core::{Error, FileDevice, Result};
-use vfs_mount::{first_free_drive, view::Options, Mount, WINFSP_NOTICE};
+use apfs_core::{find_containers, LiveVolume};
+use vfs_core::{Error, FileDevice, Result, WritableFileSystem};
+use vfs_mount::{
+    first_free_drive,
+    view::{Options, View},
+    Mount, WINFSP_NOTICE,
+};
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+use crate::{change::open_for_writing, choose, open_volume, Target};
 
 pub fn disks(out: &mut dyn Write) -> Result<()> {
     let mut found = false;
@@ -45,13 +51,15 @@ pub fn disks(out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-pub fn run(volume: Volume, drive: Option<String>) -> Result<()> {
+pub fn run(target: &Target, drive: Option<String>, write: bool) -> Result<()> {
+    let live = if write { Some(Arc::new(open_live(target)?)) } else { None };
+    let volume = if write { None } else { Some(open_volume(&target.source)?) };
     let drive = match drive {
         Some(d) => d,
         None => first_free_drive().ok_or_else(|| Error::unsupported("no free drive letter"))?,
     };
-    let info = volume.info().clone();
-    let (total_bytes, free_bytes) = volume.space()?;
+    let info = live.as_ref().map(|v| v.info()).or(volume.as_ref().map(|v| v.info())).unwrap().clone();
+    let (total_bytes, free_bytes) = volume.as_ref().map_or(Ok((0, 0)), |v| v.space())?;
     let options = Options {
         fs_name: "APFS".into(),
         label: info.name.clone(),
@@ -64,8 +72,14 @@ pub fn run(volume: Volume, drive: Option<String>) -> Result<()> {
     if unsafe { SetConsoleCtrlHandler(Some(on_stop), 1) } == 0 {
         return Err(io::Error::last_os_error().into());
     }
-    let mount = Mount::new(Arc::new(volume), options, &drive)?;
-    println!("{} is open at {} (read-only). Press Ctrl+C to close it.", info.name.escape_debug(), mount.drive());
+    let (view, access) = match (&live, volume) {
+        (Some(live), _) => (View::writable(live.clone(), options), "reading and writing, EXPERIMENTAL"),
+        (None, Some(volume)) => (View::new(Arc::new(volume), options), "reading only"),
+        (None, None) => unreachable!(),
+    };
+    let mount = Mount::new(view, &drive)?;
+    println!("{} is open at {} for {access}.", info.name.escape_debug(), mount.drive());
+    println!("Press Ctrl+C to close it before you unplug the disk.");
     if !mount.visible_to_all {
         println!("Note: without Administrator rights the drive is visible only in this session.");
     }
@@ -76,7 +90,19 @@ pub fn run(volume: Volume, drive: Option<String>) -> Result<()> {
         stop = STOP.1.wait(stop).unwrap();
     }
     drop(mount);
+    if let Some(live) = live {
+        live.sync()?;
+    }
+    println!("Closed. The disk can be unplugged.");
     Ok(())
+}
+
+fn open_live(target: &Target) -> Result<LiveVolume> {
+    let dev = Arc::new(open_for_writing(target)?);
+    let (container, volume) = choose(&target.source, dev)?;
+    LiveVolume::open(container, volume, |e| {
+        eprintln!("apfs: writing failed: {e}\nThe last changes are lost, and no more are accepted. Close the drive with Ctrl+C.");
+    })
 }
 
 static STOP: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());

@@ -1,21 +1,23 @@
-//! The WinFsp binding: just the parts of its C API that a read-only drive needs.
+//! The WinFsp binding: just the parts of its C API that a drive needs.
 //! The DLL is loaded at run time so that a missing WinFsp gives a clear message.
 
 use std::{
     ffi::{c_void, CStr},
+    fs::File,
     io, mem,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr, slice,
-    sync::{Arc, OnceLock},
+    sync::{Mutex, MutexGuard, OnceLock},
 };
 
-use vfs_core::{Error, FileHandle, FileSystem, Result};
+use vfs_core::{Error, FileHandle, Result, WritableFileSystem};
 use windows_sys::Win32::{
     Foundation::{
         LocalFree, HMODULE, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
-        STATUS_END_OF_FILE, STATUS_FILE_CORRUPT_ERROR, STATUS_FILE_IS_A_DIRECTORY, STATUS_INTERNAL_ERROR,
-        STATUS_IO_DEVICE_ERROR, STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY, STATUS_NOT_A_REPARSE_POINT,
-        STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_REPARSE,
+        STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_FILE_CORRUPT_ERROR,
+        STATUS_FILE_IS_A_DIRECTORY, STATUS_INTERNAL_ERROR, STATUS_INVALID_DEVICE_REQUEST, STATUS_IO_DEVICE_ERROR,
+        STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY, STATUS_NOT_A_REPARSE_POINT, STATUS_NOT_SUPPORTED,
+        STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_REPARSE,
         STATUS_SUCCESS,
     },
     Security::{
@@ -29,7 +31,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::view::{Entry, FileInfo, Node, Options, View, MAX_NAME};
+use crate::view::{file_time_now, Entry, FileInfo, Node, View, MAX_NAME};
 
 // ---- C declarations (winfsp.h, fsctl.h) ----
 
@@ -63,8 +65,19 @@ const REPARSE_POINTS: u32 = 1 << 4;
 const READ_ONLY_VOLUME: u32 = 1 << 9;
 const POST_CLEANUP_WHEN_MODIFIED_ONLY: u32 = 1 << 10;
 const PASS_QUERY_DIRECTORY_FILE_NAME: u32 = 1 << 13;
+const FLUSH_AND_PURGE_ON_CLEANUP: u32 = 1 << 14;
 const UM_FILE_CONTEXT_IS_USER_CONTEXT2: u32 = 1 << 16;
 const ALLOW_OPEN_IN_KERNEL_MODE: u32 = 1 << 24;
+
+/// Bit in `additional_flags` that makes `timeouts[0]` count.
+const VOLUME_INFO_TIMEOUT_VALID: u32 = 1 << 0;
+
+/// Bits of the `Cleanup` flags.
+const CLEANUP_DELETE: u32 = 0x01;
+const CLEANUP_SET_LAST_WRITE_TIME: u32 = 0x40;
+
+/// `CreateOptions` bit for directories.
+const FILE_DIRECTORY_FILE: u32 = 1;
 
 #[repr(C)]
 struct VolumeInfo {
@@ -104,34 +117,44 @@ type ReparseByName = unsafe extern "C" fn(Fs, *mut c_void, *const u16, u8, *mut 
 #[repr(C)]
 struct Interface {
     get_volume_info: unsafe extern "C" fn(Fs, *mut VolumeInfo) -> NTSTATUS,
-    set_volume_label: Unused,
+    set_volume_label: unsafe extern "C" fn() -> NTSTATUS,
     get_security_by_name: unsafe extern "C" fn(Fs, *mut u16, *mut u32, PSECURITY_DESCRIPTOR, *mut usize) -> NTSTATUS,
-    create: Unused,
+    create: unsafe extern "C" fn(
+        Fs,
+        *const u16,
+        u32,
+        u32,
+        u32,
+        PSECURITY_DESCRIPTOR,
+        u64,
+        *mut *mut c_void,
+        *mut FileInfo,
+    ) -> NTSTATUS,
     open: unsafe extern "C" fn(Fs, *const u16, u32, u32, *mut *mut c_void, *mut FileInfo) -> NTSTATUS,
-    overwrite: Unused,
-    cleanup: Unused,
+    overwrite: unsafe extern "C" fn(Fs, *mut c_void, u32, u8, u64, *mut FileInfo) -> NTSTATUS,
+    cleanup: unsafe extern "C" fn(Fs, *mut c_void, *const u16, u32),
     close: unsafe extern "C" fn(Fs, *mut c_void),
     read: unsafe extern "C" fn(Fs, *mut c_void, *mut c_void, u64, u32, *mut u32) -> NTSTATUS,
-    write: Unused,
-    flush: Unused,
+    write: unsafe extern "C" fn(Fs, *mut c_void, *const c_void, u64, u32, u8, u8, *mut u32, *mut FileInfo) -> NTSTATUS,
+    flush: unsafe extern "C" fn(Fs, *mut c_void, *mut FileInfo) -> NTSTATUS,
     get_file_info: unsafe extern "C" fn(Fs, *mut c_void, *mut FileInfo) -> NTSTATUS,
-    set_basic_info: Unused,
-    set_file_size: Unused,
+    set_basic_info: unsafe extern "C" fn(Fs, *mut c_void, u32, u64, u64, u64, u64, *mut FileInfo) -> NTSTATUS,
+    set_file_size: unsafe extern "C" fn(Fs, *mut c_void, u64, u8, *mut FileInfo) -> NTSTATUS,
     can_delete: Unused,
-    rename: Unused,
+    rename: unsafe extern "C" fn(Fs, *mut c_void, *const u16, *const u16, u8) -> NTSTATUS,
     get_security: unsafe extern "C" fn(Fs, *mut c_void, PSECURITY_DESCRIPTOR, *mut usize) -> NTSTATUS,
-    set_security: Unused,
+    set_security: unsafe extern "C" fn() -> NTSTATUS,
     read_directory:
         unsafe extern "C" fn(Fs, *mut c_void, *const u16, *const u16, *mut c_void, u32, *mut u32) -> NTSTATUS,
     resolve_reparse_points:
         unsafe extern "C" fn(Fs, *mut u16, u32, u8, *mut c_void, *mut c_void, *mut usize) -> NTSTATUS,
     get_reparse_point: unsafe extern "C" fn(Fs, *mut c_void, *const u16, *mut c_void, *mut usize) -> NTSTATUS,
-    set_reparse_point: Unused,
-    delete_reparse_point: Unused,
+    set_reparse_point: unsafe extern "C" fn() -> NTSTATUS,
+    delete_reparse_point: unsafe extern "C" fn() -> NTSTATUS,
     get_stream_info: Unused,
     get_dir_info_by_name: unsafe extern "C" fn(Fs, *mut c_void, *const u16, *mut DirInfo) -> NTSTATUS,
     control: Unused,
-    set_delete: Unused,
+    set_delete: unsafe extern "C" fn(Fs, *mut c_void, *const u16, u8) -> NTSTATUS,
     create_ex: Unused,
     overwrite_ex: Unused,
     get_ea: Unused,
@@ -241,7 +264,7 @@ unsafe fn from_wide<'a>(p: *const u16) -> Option<&'a [u16]> {
 struct State {
     api: Api,
     view: View,
-    /// Read and execute for everyone. macOS owners mean nothing on this machine.
+    /// The same rights for everyone. macOS owners mean nothing on this machine.
     security: Vec<u8>,
 }
 
@@ -264,8 +287,8 @@ pub fn first_free_drive() -> Option<String> {
 }
 
 impl Mount {
-    /// Mounts `fs` at `drive`, for example `E:`.
-    pub fn new(fs: Arc<dyn FileSystem>, options: Options, drive: &str) -> Result<Self> {
+    /// Mounts `view` at `drive`, for example `E:`.
+    pub fn new(view: View, drive: &str) -> Result<Self> {
         let letter = match drive.as_bytes() {
             [c, b':'] if c.is_ascii_alphabetic() => c.to_ascii_uppercase() as char,
             _ => return Err(Error::unsupported("the mount point must be a drive letter such as E:")),
@@ -275,9 +298,9 @@ impl Mount {
         if unsafe { GetLogicalDrives() } & (1 << (letter as u32 - 'A' as u32)) != 0 {
             return Err(Error::unsupported(format!("{drive} is already in use")));
         }
-        let params = volume_params(&options);
-        let state =
-            Box::new(State { api: Api::load()?, security: security_descriptor()?, view: View::new(fs, options) });
+        let params = volume_params(&view);
+        let security = security_descriptor(view.writer().is_some())?;
+        let state = Box::new(State { api: Api::load()?, security, view });
         let interface = Box::new(interface());
         let device = wide("WinFsp.Disk");
         let mut raw: Fs = ptr::null_mut();
@@ -307,6 +330,13 @@ impl Mount {
 
 impl Drop for Mount {
     fn drop(&mut self) {
+        if self.state.view.writer().is_some() {
+            // Have Windows hand over what open files still have in its cache.
+            let drive = format!(r"\\.\{}", self.drive);
+            if let Ok(volume) = File::options().read(true).write(true).open(drive) {
+                let _ = volume.sync_all();
+            }
+        }
         // SAFETY: `fs` is valid; each of these is allowed whether or not the
         // dispatcher runs or a mount point is set.
         unsafe {
@@ -325,14 +355,13 @@ fn check(what: &str, status: NTSTATUS) -> Result<()> {
     }
 }
 
-fn volume_params(options: &Options) -> VolumeParams {
-    // Nothing can change on a read-only volume, so let Windows cache for good.
+fn volume_params(view: &View) -> VolumeParams {
+    let options = &view.options;
+    // Nothing changes behind the back of WinFsp, so let Windows cache for good.
     const FOREVER: u32 = u32::MAX;
     let mut flags = CASE_PRESERVED_NAMES
         | UNICODE_ON_DISK
-        | PERSISTENT_ACLS
         | REPARSE_POINTS
-        | READ_ONLY_VOLUME
         | POST_CLEANUP_WHEN_MODIFIED_ONLY
         | PASS_QUERY_DIRECTORY_FILE_NAME
         | UM_FILE_CONTEXT_IS_USER_CONTEXT2
@@ -340,6 +369,11 @@ fn volume_params(options: &Options) -> VolumeParams {
     if options.case_sensitive {
         flags |= CASE_SENSITIVE_SEARCH;
     }
+    flags |= match view.writer() {
+        // Written data must not stay in a cache that is lost when the drive closes.
+        Some(_) => FLUSH_AND_PURGE_ON_CLEANUP,
+        None => READ_ONLY_VOLUME | PERSISTENT_ACLS,
+    };
     let mut file_system_name = [0; 16];
     for (to, from) in file_system_name[..15].iter_mut().zip(options.fs_name.encode_utf16()) {
         *to = from;
@@ -362,16 +396,17 @@ fn volume_params(options: &Options) -> VolumeParams {
         flags,
         prefix: [0; 192],
         file_system_name,
-        additional_flags: 0,
-        timeouts: [0; 5],
+        additional_flags: VOLUME_INFO_TIMEOUT_VALID,
+        timeouts: [1000, 0, 0, 0, 0], // the free space changes
         fsext_control_code: 0,
         reserved32: 0,
         reserved64: [0; 2],
     }
 }
 
-fn security_descriptor() -> Result<Vec<u8>> {
-    let sddl = wide("O:BAG:BAD:P(A;;FRFX;;;WD)");
+fn security_descriptor(writable: bool) -> Result<Vec<u8>> {
+    let rights = if writable { "FA" } else { "FRFX" };
+    let sddl = wide(&format!("O:BAG:BAD:P(A;;{rights};;;WD)"));
     let (mut sd, mut size) = (ptr::null_mut(), 0);
     // SAFETY: on success `sd` points to `size` bytes that must go to LocalFree.
     unsafe {
@@ -388,10 +423,22 @@ fn security_descriptor() -> Result<Vec<u8>> {
 // ---- Callbacks ----
 
 struct Open {
-    node: Node,
+    node: Mutex<Node>,
     /// Opened by the first read, so that unreadable files still have properties.
     handle: OnceLock<std::result::Result<Box<dyn FileHandle>, NTSTATUS>>,
-    entries: OnceLock<Vec<Entry>>,
+    /// The listing being read, taken when it was started.
+    entries: Mutex<Vec<Entry>>,
+}
+
+impl Open {
+    fn into_context(node: Node) -> *mut c_void {
+        let open = Self { node: Mutex::new(node), handle: OnceLock::new(), entries: Mutex::default() };
+        Box::into_raw(Box::new(open)).cast()
+    }
+
+    fn node(&self) -> MutexGuard<'_, Node> {
+        self.node.lock().unwrap()
+    }
 }
 
 fn status(e: &Error) -> NTSTATUS {
@@ -399,11 +446,13 @@ fn status(e: &Error) -> NTSTATUS {
         Error::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
         Error::NotADirectory => STATUS_OBJECT_PATH_NOT_FOUND,
         Error::NotAFile => STATUS_FILE_IS_A_DIRECTORY,
-        // Only changes can fail this way, and the drive is read-only.
-        Error::AlreadyExists | Error::NotEmpty | Error::NoSpace => STATUS_MEDIA_WRITE_PROTECTED,
+        Error::AlreadyExists => STATUS_OBJECT_NAME_COLLISION,
+        Error::NotEmpty => STATUS_DIRECTORY_NOT_EMPTY,
+        Error::NoSpace => STATUS_DISK_FULL,
         Error::Unsupported(_) => STATUS_NOT_SUPPORTED,
         Error::Corrupt(_) => STATUS_FILE_CORRUPT_ERROR,
         Error::Io(e) if e.kind() == io::ErrorKind::PermissionDenied => STATUS_ACCESS_DENIED,
+        Error::Io(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => STATUS_MEDIA_WRITE_PROTECTED,
         Error::Io(_) => STATUS_IO_DEVICE_ERROR,
     }
 }
@@ -426,6 +475,10 @@ unsafe fn state<'a>(fs: Fs) -> &'a State {
 
 unsafe fn context<'a>(ctx: *mut c_void) -> &'a Open {
     &*(ctx as *const Open)
+}
+
+fn writer(state: &State) -> std::result::Result<&dyn WritableFileSystem, NTSTATUS> {
+    state.view.writer().ok_or(STATUS_MEDIA_WRITE_PROTECTED)
 }
 
 /// Copies `data` out following the usual in/out size protocol.
@@ -451,32 +504,32 @@ unsafe fn copy_out(
 fn interface() -> Interface {
     Interface {
         get_volume_info,
-        set_volume_label: Some(read_only),
+        set_volume_label: not_supported,
         get_security_by_name,
-        create: Some(read_only),
+        create,
         open,
-        overwrite: Some(read_only),
-        cleanup: None,
+        overwrite,
+        cleanup,
         close,
         read,
-        write: Some(read_only),
-        flush: None,
+        write,
+        flush,
         get_file_info,
-        set_basic_info: Some(read_only),
-        set_file_size: Some(read_only),
-        can_delete: Some(read_only),
-        rename: Some(read_only),
+        set_basic_info,
+        set_file_size,
+        can_delete: None,
+        rename,
         get_security,
-        set_security: Some(read_only),
+        set_security: not_supported,
         read_directory,
         resolve_reparse_points,
         get_reparse_point,
-        set_reparse_point: Some(read_only),
-        delete_reparse_point: Some(read_only),
+        set_reparse_point: not_supported,
+        delete_reparse_point: not_supported,
         get_stream_info: None,
         get_dir_info_by_name,
         control: None,
-        set_delete: Some(read_only),
+        set_delete,
         create_ex: None,
         overwrite_ex: None,
         get_ea: None,
@@ -487,18 +540,184 @@ fn interface() -> Interface {
     }
 }
 
-/// Stands in for every modifying operation. It ignores its arguments, which
-/// the x64 and ARM64 calling conventions allow because the caller cleans up.
-unsafe extern "C" fn read_only() -> NTSTATUS {
-    STATUS_MEDIA_WRITE_PROTECTED
+/// Stands in for several operations. It ignores its arguments, which the x64
+/// and ARM64 calling conventions allow because the caller cleans up.
+unsafe extern "C" fn not_supported() -> NTSTATUS {
+    STATUS_INVALID_DEVICE_REQUEST
+}
+
+unsafe extern "C" fn create(
+    fs: Fs,
+    name: *const u16,
+    create_options: u32,
+    _granted_access: u32,
+    _attributes: u32,
+    _security: PSECURITY_DESCRIPTOR,
+    _allocation_size: u64,
+    ctx: *mut *mut c_void,
+    info: *mut FileInfo,
+) -> NTSTATUS {
+    guard(|| {
+        let state = state(fs);
+        writer(state)?;
+        let is_dir = create_options & FILE_DIRECTORY_FILE != 0;
+        let node = state.view.create(from_wide(name).unwrap_or(&[]), is_dir).map_err(|e| status(&e))?;
+        return_node(state, node, ctx, info);
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn overwrite(
+    fs: Fs,
+    ctx: *mut c_void,
+    _attributes: u32,
+    _replace_attributes: u8,
+    _allocation_size: u64,
+    info: *mut FileInfo,
+) -> NTSTATUS {
+    guard(|| {
+        let state = state(fs);
+        let id = context(ctx).node().id;
+        writer(state)?.set_size(id, 0).map_err(|e| status(&e))?;
+        current_info(state, ctx, info)
+    })
+}
+
+/// The last handle was closed. Errors cannot be returned from here.
+unsafe extern "C" fn cleanup(fs: Fs, ctx: *mut c_void, name: *const u16, flags: u32) {
+    guard(|| {
+        let state = state(fs);
+        let result = if flags & CLEANUP_DELETE != 0 {
+            state.view.remove(from_wide(name).unwrap_or(&[]))
+        } else if flags & CLEANUP_SET_LAST_WRITE_TIME != 0 {
+            let id = context(ctx).node().id;
+            state.view.set_times(id, 0, 0, file_time_now())
+        } else {
+            Ok(())
+        };
+        if let Err(e) = result {
+            eprintln!("apfs: {}: {e}", context(ctx).node().path.escape_debug());
+        }
+        Ok(())
+    });
+}
+
+unsafe extern "C" fn write(
+    fs: Fs,
+    ctx: *mut c_void,
+    buffer: *const c_void,
+    offset: u64,
+    length: u32,
+    to_end_of_file: u8,
+    constrained: u8,
+    transferred: *mut u32,
+    info: *mut FileInfo,
+) -> NTSTATUS {
+    guard(|| {
+        *transferred = 0;
+        let state = state(fs);
+        let writer = writer(state)?;
+        let id = context(ctx).node().id;
+        let mut data = slice::from_raw_parts(buffer as *const u8, length as usize);
+        let mut offset = offset;
+        if to_end_of_file != 0 || constrained != 0 {
+            let size = writer.metadata(id).map_err(|e| status(&e))?.size;
+            if constrained != 0 {
+                // Windows writes back whole pages, which must not make the file longer.
+                data = &data[..size.saturating_sub(offset).min(length as u64) as usize];
+            } else {
+                offset = size;
+            }
+        }
+        if !data.is_empty() {
+            writer.write(id, offset, data).map_err(|e| status(&e))?;
+        }
+        *transferred = data.len() as u32;
+        current_info(state, ctx, info)
+    })
+}
+
+/// Flushes one file or, without a context, the whole drive; both are the same here.
+unsafe extern "C" fn flush(fs: Fs, ctx: *mut c_void, info: *mut FileInfo) -> NTSTATUS {
+    guard(|| {
+        let state = state(fs);
+        if let Some(writer) = state.view.writer() {
+            writer.sync().map_err(|e| status(&e))?;
+        }
+        if ctx.is_null() {
+            return Ok(());
+        }
+        current_info(state, ctx, info)
+    })
+}
+
+/// Windows attributes have no place on an APFS volume and are ignored.
+unsafe extern "C" fn set_basic_info(
+    fs: Fs,
+    ctx: *mut c_void,
+    _attributes: u32,
+    created: u64,
+    accessed: u64,
+    modified: u64,
+    _changed: u64,
+    info: *mut FileInfo,
+) -> NTSTATUS {
+    guard(|| {
+        let state = state(fs);
+        writer(state)?;
+        if (created, accessed, modified) != (0, 0, 0) {
+            let id = context(ctx).node().id;
+            state.view.set_times(id, created, accessed, modified).map_err(|e| status(&e))?;
+        }
+        current_info(state, ctx, info)
+    })
+}
+
+unsafe extern "C" fn set_file_size(
+    fs: Fs,
+    ctx: *mut c_void,
+    size: u64,
+    is_allocation_size: u8,
+    info: *mut FileInfo,
+) -> NTSTATUS {
+    guard(|| {
+        let state = state(fs);
+        let writer = writer(state)?;
+        let id = context(ctx).node().id;
+        // Space is not reserved in advance, but a file never exceeds its allocation.
+        if is_allocation_size == 0 || size < writer.metadata(id).map_err(|e| status(&e))?.size {
+            writer.set_size(id, size).map_err(|e| status(&e))?;
+        }
+        current_info(state, ctx, info)
+    })
+}
+
+unsafe extern "C" fn set_delete(fs: Fs, _: *mut c_void, name: *const u16, delete: u8) -> NTSTATUS {
+    guard(|| {
+        let state = state(fs);
+        writer(state)?;
+        if delete != 0 {
+            state.view.check_remove(from_wide(name).unwrap_or(&[])).map_err(|e| status(&e))?;
+        }
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn rename(fs: Fs, ctx: *mut c_void, name: *const u16, new_name: *const u16, replace: u8) -> NTSTATUS {
+    guard(|| {
+        let state = state(fs);
+        writer(state)?;
+        let (from, to) = (from_wide(name).unwrap_or(&[]), from_wide(new_name).unwrap_or(&[]));
+        *context(ctx).node() = state.view.rename(from, to, replace != 0).map_err(|e| status(&e))?;
+        Ok(())
+    })
 }
 
 unsafe extern "C" fn get_volume_info(fs: Fs, out: *mut VolumeInfo) -> NTSTATUS {
     guard(|| {
         let options = &state(fs).view.options;
         let out = &mut *out;
-        out.total_size = options.total_bytes;
-        out.free_size = options.free_bytes;
+        (out.total_size, out.free_size) = state(fs).view.space().map_err(|e| status(&e))?;
         let mut len = 0;
         for (to, from) in out.label.iter_mut().zip(options.label.encode_utf16()) {
             *to = from;
@@ -543,22 +762,37 @@ unsafe extern "C" fn open(
     info: *mut FileInfo,
 ) -> NTSTATUS {
     guard(|| {
-        let view = &state(fs).view;
-        let node = view.find(from_wide(name).unwrap_or(&[])).map_err(|e| status(&e))?;
-        if !view.options.case_sensitive {
-            // Tell Windows the real spelling, so all spellings share one cache entry.
-            // WinFsp documents `info` as the start of an OpenFileInfo here.
-            let out = &mut *info.cast::<OpenFileInfo>();
-            let path: Vec<u16> = node.path.encode_utf16().collect();
-            if path.len() * 2 <= out.normalized_name_size as usize {
-                ptr::copy_nonoverlapping(path.as_ptr(), out.normalized_name, path.len());
-                out.normalized_name_size = (path.len() * 2) as u16;
-            }
-        }
-        *info = node.info;
-        *ctx = Box::into_raw(Box::new(Open { node, handle: OnceLock::new(), entries: OnceLock::new() })).cast();
+        let state = state(fs);
+        let node = state.view.find(from_wide(name).unwrap_or(&[])).map_err(|e| status(&e))?;
+        return_node(state, node, ctx, info);
         Ok(())
     })
+}
+
+/// Finishes opening or creating a file.
+unsafe fn return_node(state: &State, node: Node, ctx: *mut *mut c_void, info: *mut FileInfo) {
+    if !state.view.options.case_sensitive {
+        // Tell Windows the real spelling, so all spellings share one cache entry.
+        // WinFsp documents `info` as the start of an OpenFileInfo here.
+        let out = &mut *info.cast::<OpenFileInfo>();
+        let path: Vec<u16> = node.path.encode_utf16().collect();
+        if path.len() * 2 <= out.normalized_name_size as usize {
+            ptr::copy_nonoverlapping(path.as_ptr(), out.normalized_name, path.len());
+            out.normalized_name_size = (path.len() * 2) as u16;
+        }
+    }
+    *info = node.info;
+    *ctx = Open::into_context(node);
+}
+
+unsafe fn current_info(state: &State, ctx: *mut c_void, info: *mut FileInfo) -> std::result::Result<(), NTSTATUS> {
+    let mut node = context(ctx).node();
+    // Nothing changes on a read-only drive.
+    if state.view.writer().is_some() {
+        node.info = state.view.refresh(&node).map_err(|e| status(&e))?;
+    }
+    *info = node.info;
+    Ok(())
 }
 
 unsafe extern "C" fn close(_: Fs, ctx: *mut c_void) {
@@ -579,20 +813,19 @@ unsafe extern "C" fn read(
     guard(|| {
         *transferred = 0;
         let open = context(ctx);
-        let handle = open.handle.get_or_init(|| state(fs).view.fs.open(open.node.id).map_err(|e| status(&e)));
+        let handle = open.handle.get_or_init(|| state(fs).view.fs.open(open.node().id).map_err(|e| status(&e)));
         let handle = handle.as_ref().map_err(|&s| s)?;
-        if offset >= handle.size() {
-            return Err(STATUS_END_OF_FILE);
-        }
         let buf = slice::from_raw_parts_mut(buffer as *mut u8, length as usize);
         *transferred = handle.read_at(buf, offset).map_err(|e| status(&e))? as u32;
+        if *transferred == 0 && length != 0 {
+            return Err(STATUS_END_OF_FILE);
+        }
         Ok(())
     })
 }
 
-unsafe extern "C" fn get_file_info(_: Fs, ctx: *mut c_void, info: *mut FileInfo) -> NTSTATUS {
-    *info = context(ctx).node.info;
-    STATUS_SUCCESS
+unsafe extern "C" fn get_file_info(fs: Fs, ctx: *mut c_void, info: *mut FileInfo) -> NTSTATUS {
+    guard(|| current_info(state(fs), ctx, info))
 }
 
 unsafe extern "C" fn get_security(
@@ -628,27 +861,25 @@ unsafe extern "C" fn read_directory(
     const DOT_DOT: &[u16] = &[b'.' as u16; 2];
     guard(|| {
         let (state, open) = (state(fs), context(ctx));
-        if !open.node.is_dir() {
+        let node = open.node().clone();
+        if !node.is_dir() {
             return Err(STATUS_NOT_A_DIRECTORY);
         }
-        let entries = match open.entries.get() {
-            Some(entries) => entries,
-            None => {
-                let list = state.view.list(&open.node).map_err(|e| status(&e))?;
-                open.entries.get_or_init(|| list)
-            }
-        };
+        let mut entries = open.entries.lock().unwrap();
+        if marker.is_null() || entries.is_empty() {
+            *entries = state.view.list(&node).map_err(|e| status(&e))?;
+        }
         // Returns false once the buffer is full.
         let add = |name: &[u16], info: &FileInfo| {
             (state.api.add_dir_info)(&dir_info(name, info), buffer, length, transferred) != 0
         };
         let mut marker = from_wide(marker);
-        if open.node.id != state.view.fs.root() {
-            if marker.is_none() && !add(DOT, &open.node.info) {
+        if node.id != state.view.fs.root() {
+            if marker.is_none() && !add(DOT, &node.info) {
                 return Ok(());
             }
             if marker.is_none() || marker == Some(DOT) {
-                if !add(DOT_DOT, &open.node.info) {
+                if !add(DOT_DOT, &node.info) {
                     return Ok(());
                 }
                 marker = None;
@@ -656,7 +887,7 @@ unsafe extern "C" fn read_directory(
                 marker = None;
             }
         }
-        for e in View::after(entries, marker) {
+        for e in View::after(&entries, marker) {
             if !add(&e.name, &e.info) {
                 return Ok(());
             }
@@ -670,7 +901,7 @@ unsafe extern "C" fn read_directory(
 unsafe extern "C" fn get_dir_info_by_name(fs: Fs, ctx: *mut c_void, name: *const u16, out: *mut DirInfo) -> NTSTATUS {
     guard(|| {
         let name = String::from_utf16(from_wide(name).unwrap_or(&[])).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
-        let node = state(fs).view.child(&context(ctx).node, &name).map_err(|e| status(&e))?;
+        let node = state(fs).view.child(&context(ctx).node(), &name).map_err(|e| status(&e))?;
         let stored: Vec<u16> = node.path.rsplit('\\').next().unwrap_or("").encode_utf16().collect();
         if stored.len() > MAX_NAME {
             return Err(STATUS_OBJECT_NAME_NOT_FOUND);
@@ -724,11 +955,11 @@ unsafe extern "C" fn get_reparse_point(
     size: *mut usize,
 ) -> NTSTATUS {
     guard(|| {
-        let node = &context(ctx).node;
+        let node = context(ctx).node();
         if !node.is_link() {
             return Err(STATUS_NOT_A_REPARSE_POINT);
         }
-        let data = state(fs).view.reparse_data(node).map_err(|e| status(&e))?;
+        let data = state(fs).view.reparse_data(&node).map_err(|e| status(&e))?;
         copy_out(&data, buffer, size, STATUS_BUFFER_TOO_SMALL)
     })
 }
