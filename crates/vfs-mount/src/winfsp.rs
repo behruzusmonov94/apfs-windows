@@ -2,6 +2,7 @@
 //! The DLL is loaded at run time so that a missing WinFsp gives a clear message.
 
 use std::{
+    collections::{hash_map, HashMap},
     ffi::{c_void, CStr},
     fs::File,
     io, mem,
@@ -266,6 +267,15 @@ struct State {
     view: View,
     /// The same rights for everyone. macOS owners mean nothing on this machine.
     security: Vec<u8>,
+    open_files: Mutex<HashMap<FileId, OpenFile>>,
+}
+
+/// What the open handles of one file share.
+#[derive(Default)]
+struct OpenFile {
+    handles: usize,
+    /// A program chose the modification time, so delayed writes must keep it.
+    time_chosen: bool,
 }
 
 /// A mounted drive; dropping it unmounts.
@@ -300,7 +310,7 @@ impl Mount {
         }
         let params = volume_params(&view);
         let security = security_descriptor(view.writer().is_some())?;
-        let state = Box::new(State { api: Api::load()?, security, view });
+        let state = Box::new(State { api: Api::load()?, security, view, open_files: Mutex::default() });
         let interface = Box::new(interface());
         let device = wide("WinFsp.Disk");
         let mut raw: Fs = ptr::null_mut();
@@ -584,14 +594,23 @@ unsafe extern "C" fn overwrite(
     })
 }
 
-/// The last handle was closed. Errors cannot be returned from here.
+/// A handle was closed; what Windows had cached is written by now. Errors cannot be returned from here.
 unsafe extern "C" fn cleanup(fs: Fs, ctx: *mut c_void, name: *const u16, flags: u32) {
     guard(|| {
         let state = state(fs);
+        let id = context(ctx).node().id;
+        if let hash_map::Entry::Occupied(mut file) = state.open_files.lock().unwrap().entry(id) {
+            // WinFsp writes the cache out before the last handle gets here.
+            file.get_mut().handles -= 1;
+            if file.get().handles == 0 {
+                file.remove();
+            } else if flags & CLEANUP_SET_LAST_WRITE_TIME != 0 {
+                file.get_mut().time_chosen = false;
+            }
+        }
         let result = if flags & CLEANUP_DELETE != 0 {
             state.view.remove(from_wide(name).unwrap_or(&[]))
         } else if flags & CLEANUP_SET_LAST_WRITE_TIME != 0 {
-            let id = context(ctx).node().id;
             state.view.set_times(id, 0, 0, file_time_now())
         } else {
             Ok(())
@@ -632,7 +651,8 @@ unsafe extern "C" fn write(
         }
         if !data.is_empty() {
             writer.write(id, offset, data).map_err(|e| status(&e))?;
-            if constrained == 0 {
+            let chosen = || state.open_files.lock().unwrap().get(&id).is_some_and(|f| f.time_chosen);
+            if constrained == 0 || !chosen() {
                 touch(state, id)?;
             }
         }
@@ -672,6 +692,9 @@ unsafe extern "C" fn set_basic_info(
         if (created, accessed, modified) != (0, 0, 0) {
             let id = context(ctx).node().id;
             state.view.set_times(id, created, accessed, modified).map_err(|e| status(&e))?;
+            if modified != 0 {
+                state.open_files.lock().unwrap().entry(id).or_default().time_chosen = true;
+            }
         }
         current_info(state, ctx, info)
     })
@@ -789,12 +812,12 @@ unsafe fn return_node(state: &State, node: Node, ctx: *mut *mut c_void, info: *m
         }
     }
     *info = node.info;
+    state.open_files.lock().unwrap().entry(node.id).or_default().handles += 1;
     *ctx = Open::into_context(node);
 }
 
 /// Marks a file as modified now. `cleanup` does so too, but Windows keeps showing
-/// the properties it got last, so they should already have the new time. Not for
-/// delayed writes from the cache: a program may have set another time meanwhile.
+/// the properties it got last, so they should already have the new time.
 fn touch(state: &State, id: FileId) -> std::result::Result<(), NTSTATUS> {
     state.view.set_times(id, 0, 0, file_time_now()).map_err(|e| status(&e))
 }

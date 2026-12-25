@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 
 apfs, disk, source, manifest, big_mb, *options = sys.argv[1:]
 BIG = int(big_mb) << 20
@@ -262,13 +263,20 @@ def big():
 
 with Mount("--write", *options):
     os.mkdir(TOP)
+    failed = False
     for step in [copies, explorer, names_and_times, changes]:
         print(f"-- {step.__name__}", flush=True)
-        step()
+        try:
+            step()
+        except Exception:
+            # Go on, to learn about all problems from one run.
+            traceback.print_exc()
+            failed = True
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         print(f"{sum(pool.map(random_user, range(6)))} random operations", flush=True)
     big()
     expected = tree(TOP)
+    assert not failed, "some steps failed"
 
 # Ending the program without closing the drive loses only the last seconds.
 with Mount():
