@@ -4,9 +4,9 @@ A fast, open-source APFS driver in Rust. The goal: format an external SSD as
 APFS on a Mac and use it on Windows like any other drive.
 
 **Status: early.** Reading works from the command line. Opening a disk as a
-Windows drive is implemented but has not been tried on real hardware yet.
-Writing is experimental: it works from the command line on images and, on
-Windows, on real disks. Use it only on disks that hold nothing you need.
+Windows drive, for reading or also for writing, is implemented but has not been
+tried on real hardware yet. Writing is experimental in every form. Use it only on
+disks that hold nothing you need.
 
 ## Opening an SSD as a Windows drive
 
@@ -22,11 +22,22 @@ Windows, on real disks. Use it only on disks that hold nothing you need.
    apfs mount \\.\PhysicalDrive1 E:
    ```
 
+This drive is read-only. To also create, change and delete files with Explorer and
+other programs (**experimental, only for disks that hold nothing you need**):
+
+```
+apfs mount \\.\PhysicalDrive1 E: --write --real-disk
+```
+
+Changes reach the disk within a few seconds. Unplugging it early or losing power
+should cost only the last of them, not the volume.
+
 Press Ctrl+C before unplugging the disk. If Windows offers to format the disk,
 decline: that would erase it.
 
 macOS file permissions are ignored, so everyone using the PC can read the whole
-drive. Characters that Windows forbids in names, such as `:` and `?`, are
+drive, and change it if it is writable. Windows attributes such as "hidden" are
+not stored. Characters that Windows forbids in names, such as `:` and `?`, are
 replaced by characters from the Unicode private-use area.
 
 ## Commands
@@ -37,7 +48,7 @@ apfs ls   DISK [PATH] [-l]
 apfs cat  DISK PATH
 apfs cp   DISK PATH DEST       # copy a file or a whole tree
 apfs disks                     # Windows: find APFS disks
-apfs mount DISK [DRIVE]        # Windows: open as a read-only drive
+apfs mount DISK [DRIVE]        # Windows: open as a drive; --write allows changes
 ```
 
 These change an image (keep a copy of it) or, with `--real-disk`, a real disk on
@@ -66,7 +77,7 @@ macOS (with `sudo`). If a disk has several volumes, choose one with
 | Read-only drive on Windows (WinFsp) | implemented, not yet tried on real hardware |
 | Writing to images from the command line | experimental |
 | Writing to disks from the command line (Windows) | experimental; passed a first test on a USB SSD |
-| Writable Windows drive | planned |
+| Writable Windows drive (WinFsp) | experimental, not yet tried on real hardware |
 | Snapshots, sealed system volumes, Fusion Drives | no |
 
 Internal disks of Macs with a T2 or Apple silicon chip cannot be read on another
@@ -93,7 +104,9 @@ computer: their keys never leave the chip.
 As on macOS, changes never overwrite data in use. Everything new goes to free
 blocks, and a single superblock write at the end makes it take effect, so an
 interrupted write should leave either the old state or the new one. Long copies
-are committed in several such steps.
+are committed in several such steps, and a writable drive commits every few
+seconds. If the disk fails, the drive goes back to the last commit and becomes
+read-only.
 
 Refused, with nothing changed: volumes that are encrypted, sealed or have
 snapshots (Time Machine makes those), containers too large for the simple space
@@ -122,7 +135,8 @@ never panics. Writing is tested by random changes, simulated power cuts and by
 taking turns with macOS on the same volume, with Apple's `fsck_apfs` checking the
 result each time. CI then mounts the same images on Windows, both as files and as an
 attached disk, compares every file again, writes to an
-image and to an attached virtual disk on Windows and checks both on macOS.
+image and to an attached virtual disk on Windows, from the command line and
+through a writable drive, and checks the results on macOS.
 
 The driver is written from Apple's published *Apple File System Reference*.
 Please do not copy code from GPL projects such as `apfs-fuse` or `linux-apfs-rw`.
