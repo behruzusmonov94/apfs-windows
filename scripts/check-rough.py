@@ -194,8 +194,12 @@ def speed(top, name):
 
 try:
     subprocess.run([apfs, "auto", "on"], check=True)
-    subprocess.run([apfs, "auto", "write", volume], check=True)
     plug_in()
+    for _ in range(120):
+        if any(f"{volume}: opened at" in line for line in log()):
+            break
+        time.sleep(0.25)
+    subprocess.run([apfs, "auto", "write", volume], check=True)
     top = drive()
     print("-- speed", flush=True)
     speed(os.environ["SystemDrive"] + "\\", "NTFS")
