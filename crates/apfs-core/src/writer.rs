@@ -182,6 +182,11 @@ impl Writer {
         self.env.should_commit() || !self.has_room(0, true)
     }
 
+    /// Whether [`Writer::write`] would accept this much data.
+    pub(crate) fn has_room_for(&self, bytes: u64) -> bool {
+        self.has_room(bytes / self.env.block_size as u64 + 2, false)
+    }
+
     fn has_room(&self, blocks: u64, frees_space: bool) -> bool {
         self.env.has_room(blocks + 2 * self.files.changed_nodes() as u64, frees_space)
     }

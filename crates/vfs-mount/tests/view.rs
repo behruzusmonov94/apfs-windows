@@ -165,6 +165,34 @@ fn changes() {
     assert!(matches!(v.find(&wide("\\docs\\Yangi papka")), Err(Error::NotFound)));
     let (total, free) = v.space().unwrap();
     assert!(free > 0 && free < total);
+
+    // Windows grows a file first and brings the data later, so growing must fail
+    // when the data would not fit any more, also next to other growing files.
+    let ids = ["\\one", "\\two"].map(|p| v.create(&wide(p), false).unwrap().id);
+    ids.iter().for_each(|&id| v.opened(id));
+    let piece = vec![1; 1 << 20];
+    let mut sizes = [0; 2];
+    let error = loop {
+        let i = (sizes[0] > sizes[1]) as usize;
+        match v.set_size(ids[i], sizes[i] + piece.len() as u64) {
+            Ok(()) => sizes[i] += piece.len() as u64,
+            Err(e) => break e,
+        }
+    };
+    assert!(matches!(error, Error::NoSpace));
+    let (_, left) = v.space().unwrap();
+    assert!(left < 16 << 20 && sizes[0] + sizes[1] + left > free - (1 << 20), "{left} of {free}");
+    assert!(matches!(v.check_size(ids[0], sizes[0] + (16 << 20)), Err(Error::NoSpace)));
+    let other = v.create(&wide("\\other"), false).unwrap().id;
+    assert!(matches!(v.write(other, 0, &vec![0; 16 << 20], false), Err(Error::NoSpace)));
+    // Small changes still work, and everything promised fits.
+    v.write(file.id, 0, b"more", true).unwrap();
+    for (id, size) in ids.into_iter().zip(sizes) {
+        let pieces = (0..size as usize / piece.len()).rev();
+        pieces.for_each(|i| v.write(id, (i * piece.len()) as u64, &piece, true).unwrap());
+        v.closed(id);
+    }
+    v.writer().unwrap().sync().unwrap();
     drop(v);
     std::fs::remove_file(copy).unwrap();
 

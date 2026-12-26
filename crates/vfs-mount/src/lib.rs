@@ -3,6 +3,7 @@
 //! [`view`] holds everything that does not depend on Windows and is tested on
 //! any platform; `winfsp` is the thin layer that hands it to WinFsp.
 
+mod promises;
 pub mod view;
 #[cfg(windows)]
 mod winfsp;

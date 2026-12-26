@@ -305,6 +305,18 @@ impl WritableFileSystem for LiveVolume {
         self.shared.lock()?.writer.as_ref().ok_or_else(unusable)?.space()
     }
 
+    fn has_room(&self, bytes: u64) -> Result<bool> {
+        let mut state = self.shared.lock()?;
+        state.check()?;
+        let fits = |state: &State| Ok::<_, Error>(state.writer.as_ref().ok_or_else(unusable)?.has_room_for(bytes));
+        if !fits(&state)? && state.writer.as_ref().is_some_and(Writer::is_dirty) {
+            // Blocks freed since the last commit can be used after the next one.
+            let _exclusive = self.shared.contents.write().map_err(|_| unusable())?;
+            self.shared.commit(&mut state)?;
+        }
+        fits(&state)
+    }
+
     fn create(&self, dir: FileId, name: &str, is_dir: bool) -> Result<FileId> {
         self.shared.change(|w| if is_dir { w.create_dir(dir, name) } else { w.create_file(dir, name) })
     }

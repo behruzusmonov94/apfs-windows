@@ -595,7 +595,8 @@ unsafe extern "C" fn overwrite(
     guard(|| {
         let state = state(fs);
         let id = context(ctx).node().id;
-        writer(state)?.set_size(id, 0).map_err(|e| status(&e))?;
+        writer(state)?;
+        state.view.set_size(id, 0).map_err(|e| status(&e))?;
         touch(state, id)?;
         current_info(state, ctx, info)
     })
@@ -648,7 +649,7 @@ unsafe extern "C" fn write(
             }
         }
         if !data.is_empty() {
-            writer.write(id, offset, data).map_err(|e| status(&e))?;
+            state.view.write(id, offset, data, constrained != 0).map_err(|e| status(&e))?;
             if constrained == 0 {
                 touch(state, id)?;
             }
@@ -705,9 +706,11 @@ unsafe extern "C" fn set_file_size(
         let state = state(fs);
         let writer = writer(state)?;
         let id = context(ctx).node().id;
-        // Space is not reserved in advance, but a file never exceeds its allocation.
+        // A file never exceeds its allocation, and more than its size is not kept.
         if is_allocation_size == 0 || size < writer.metadata(id).map_err(|e| status(&e))?.size {
-            writer.set_size(id, size).map_err(|e| status(&e))?;
+            state.view.set_size(id, size).map_err(|e| status(&e))?;
+        } else {
+            state.view.check_size(id, size).map_err(|e| status(&e))?;
         }
         if is_allocation_size == 0 {
             touch(state, id)?;
@@ -806,6 +809,7 @@ unsafe fn return_node(state: &State, node: Node, ctx: *mut *mut c_void, info: *m
         }
     }
     *info = node.info;
+    state.view.opened(node.id);
     *ctx = Open::into_context(node);
     state.open.lock().unwrap().insert(*ctx as usize);
 }
@@ -831,8 +835,10 @@ unsafe fn current_info(state: &State, ctx: *mut c_void, info: *mut FileInfo) -> 
 
 unsafe extern "C" fn close(fs: Fs, ctx: *mut c_void) {
     guard(|| {
-        state(fs).open.lock().unwrap().remove(&(ctx as usize));
-        drop(Box::from_raw(ctx as *mut Open));
+        let state = state(fs);
+        state.open.lock().unwrap().remove(&(ctx as usize));
+        let open = Box::from_raw(ctx as *mut Open);
+        state.view.closed(open.node().id);
         Ok(())
     });
 }

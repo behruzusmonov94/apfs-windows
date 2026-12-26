@@ -75,6 +75,8 @@ pub struct Times {
 pub trait WritableFileSystem: FileSystem {
     /// Total and free bytes.
     fn space(&self) -> Result<(u64, u64)>;
+    /// Whether this much more data fits.
+    fn has_room(&self, bytes: u64) -> Result<bool>;
     fn create(&self, dir: FileId, name: &str, is_dir: bool) -> Result<FileId>;
     /// Writes all of `data`, growing the file if needed.
     fn write(&self, id: FileId, offset: u64, data: &[u8]) -> Result<()>;

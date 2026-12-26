@@ -2,11 +2,13 @@
 //! names, Windows attributes, times and symbolic links.
 
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use vfs_core::{winname, DirEntry, Error, FileId, FileKind, FileSystem, Metadata, Result, Times, WritableFileSystem};
+
+use crate::promises::Promises;
 
 pub const ATTR_HIDDEN: u32 = 0x2;
 pub const ATTR_DIRECTORY: u32 = 0x10;
@@ -17,7 +19,9 @@ pub const TAG_SYMLINK: u32 = 0xA000_000C;
 /// Longest name a Windows directory entry can carry, in UTF-16 units.
 pub const MAX_NAME: usize = 255;
 const MAX_LINKS: u32 = 32;
-const ALLOCATION_UNIT: u64 = 4096;
+pub(crate) const ALLOCATION_UNIT: u64 = 4096;
+/// Beyond what is promised, for changing files in place and for small files.
+const SPARE: u64 = 4 << 20;
 
 /// Same layout as WinFsp's `FSP_FSCTL_FILE_INFO`.
 #[repr(C)]
@@ -75,16 +79,17 @@ pub struct View {
     pub fs: Arc<dyn FileSystem>,
     /// The same filesystem, if it may be changed.
     writer: Option<Arc<dyn WritableFileSystem>>,
+    promises: Mutex<Promises>,
     pub options: Options,
 }
 
 impl View {
     pub fn new(fs: Arc<dyn FileSystem>, options: Options) -> Self {
-        Self { fs, writer: None, options }
+        Self { fs, writer: None, promises: Mutex::default(), options }
     }
 
     pub fn writable(fs: Arc<dyn WritableFileSystem>, options: Options) -> Self {
-        Self { fs: fs.clone(), writer: Some(fs), options }
+        Self { fs: fs.clone(), writer: Some(fs), promises: Mutex::default(), options }
     }
 
     pub fn writer(&self) -> Option<&dyn WritableFileSystem> {
@@ -93,7 +98,64 @@ impl View {
 
     /// Total and free bytes.
     pub fn space(&self) -> Result<(u64, u64)> {
-        self.writer().map_or(Ok((self.options.total_bytes, self.options.free_bytes)), |w| w.space())
+        let Some(writer) = self.writer() else { return Ok((self.options.total_bytes, self.options.free_bytes)) };
+        let (total, free) = writer.space()?;
+        Ok((total, free.saturating_sub(self.promises().total())))
+    }
+
+    fn promises(&self) -> MutexGuard<'_, Promises> {
+        self.promises.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Call this for every handle that is opened, and [`View::closed`] afterwards.
+    pub fn opened(&self, id: FileId) {
+        self.promises().opened(id);
+    }
+
+    pub fn closed(&self, id: FileId) {
+        self.promises().closed(id);
+    }
+
+    /// Whether a file could grow to `size`.
+    pub fn check_size(&self, id: FileId, size: u64) -> Result<()> {
+        self.check_growth(&self.promises(), self.fs.metadata(id)?.size, size)
+    }
+
+    fn check_growth(&self, promises: &Promises, old: u64, new: u64) -> Result<()> {
+        let needed = Promises::needed(old, new);
+        let all = needed.saturating_add(promises.total()).saturating_add(SPARE);
+        if needed == 0 || self.change()?.has_room(all)? {
+            Ok(())
+        } else {
+            Err(Error::NoSpace)
+        }
+    }
+
+    /// Changes the size of an open file and sets space aside if it grows.
+    pub fn set_size(&self, id: FileId, size: u64) -> Result<()> {
+        let mut promises = self.promises();
+        let old = self.fs.metadata(id)?.size;
+        self.check_growth(&promises, old, size)?;
+        self.change()?.set_size(id, size)?;
+        promises.resized(id, old, size);
+        Ok(())
+    }
+
+    /// Writes to an open file. `promised` data comes from the cache of Windows.
+    pub fn write(&self, id: FileId, offset: u64, data: &[u8], promised: bool) -> Result<()> {
+        let mut promises = self.promises();
+        let writer = self.change()?;
+        let len = data.len() as u64;
+        if !promised && promises.total() > 0 {
+            // Must not take the space that other data was promised.
+            let needed = promises.uncovered(id, offset, len);
+            if needed > 0 && !writer.has_room(needed.saturating_add(promises.total()))? {
+                return Err(Error::NoSpace);
+            }
+        }
+        writer.write(id, offset, data)?;
+        promises.written(id, offset, len);
+        Ok(())
     }
 
     /// Current properties of a file found earlier.

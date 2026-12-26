@@ -9,6 +9,7 @@ the files on it at the end, for checking on a Mac.
 
 import concurrent.futures
 import errno
+import faulthandler
 import hashlib
 import os
 import random
@@ -25,6 +26,8 @@ vhd = os.path.abspath(vhd)
 LOG = os.path.join(os.environ["ProgramFiles"], "APFS for Windows", "log.txt")
 MB = 1 << 20
 seen = 0
+# Something that hangs is a bug too; show where.
+faulthandler.dump_traceback_later(400, exit=True)
 
 
 def powershell(command):
@@ -185,7 +188,8 @@ def speed(top, name):
     measure("big read MB/s", 300, read_big)
     measure("small write /s", len(small), write_small)
     measure("small read /s", len(small), read_small)
-    measure("list /s", len(small), lambda: [os.stat(e) for e in os.scandir(folder)])
+    measure("list /s", len(small), lambda: [e.stat() for e in os.scandir(folder)])
+    measure("open each /s", len(small), lambda: [os.stat(e) for e in os.scandir(folder)])
     measure("delete /s", len(small), lambda: [os.remove(f"{folder}\\s{i}") for i in range(len(small))])
     measure("small write, 4 at once /s", len(small), lambda: together(write_small))
     shutil.rmtree(folder)
