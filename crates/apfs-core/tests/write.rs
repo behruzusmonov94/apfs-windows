@@ -542,46 +542,74 @@ fn power_cuts_in_use(seed: u64, time: Duration) -> usize {
     let log = std::mem::take(&mut *recorder.log.lock().unwrap());
 
     let crashed = path.with_extension("crashed");
+    let base = path.with_extension("base");
+    let flushes: Vec<_> = (ready..log.len()).filter(|&i| matches!(log[i], Op::Flush)).collect();
     let mut cuts = 0;
     let start = Instant::now();
-    while start.elapsed() < time {
-        let cut = ready + rng.below(log.len() - ready + 1);
-        let durable = log[..cut].iter().rposition(|op| matches!(op, Op::Flush)).unwrap_or(0);
-        fs::copy(&before, &crashed).unwrap();
-        let dev = FileDevice::open_image_for_writing(&crashed).unwrap();
-        let keep = rng.below(5);
-        for (i, op) in log[..cut].iter().enumerate() {
-            let Op::Write(offset, data) = op else { continue };
-            if i < durable || rng.below(4) < keep {
-                let torn = i >= durable && rng.below(8) == 0;
-                let len = if torn { data.len() / 512 / 2 * 512 } else { data.len() };
-                dev.write_at(&data[..len], *offset).unwrap();
+    while cuts == 0 || start.elapsed() < time {
+        // In order, so that `base` only has to move forward to what is durable.
+        // Half of them come when the most is on its way to the disk: before a flush.
+        let any = |rng: &mut Rng| ready + rng.below(log.len() - ready + 1);
+        let mut at: Vec<_> = (0..3).map(|_| any(&mut rng)).collect();
+        at.extend((0..3).map(|_| flushes[rng.below(flushes.len())]));
+        at.sort();
+        fs::copy(&before, &base).unwrap();
+        let base_dev = FileDevice::open_image_for_writing(&base).unwrap();
+        let mut done = 0;
+        for (round, &cut) in at.iter().enumerate() {
+            let durable = log[..cut].iter().rposition(|op| matches!(op, Op::Flush)).unwrap_or(0);
+            for op in &log[done..durable.max(done)] {
+                if let Op::Write(offset, data) = op {
+                    base_dev.write_at(data, *offset).unwrap();
+                }
             }
-        }
-        let context = format!("seed {seed}, power cut after {cut} of {} operations", log.len());
-        if let Err(report) = fsck(&crashed) {
-            panic!("{context}: {report}");
-        }
-        let found = checksums(model_of(&(Arc::new(dev) as Arc<dyn BlockDevice>)));
-        let least = steps.iter().rposition(|s| s.2.is_some_and(|end| end <= cut)).unwrap_or(0);
-        let mut state = state.clone();
-        let mut matches = found == state && least == 0;
-        for (i, (step, began, _)) in steps.iter().enumerate() {
-            if matches || *began > cut {
-                break;
+            done = durable.max(done);
+            fs::copy(&base, &crashed).unwrap();
+            let dev = FileDevice::open_image_for_writing(&crashed).unwrap();
+            let keep = rng.below(5);
+            for op in &log[done..cut] {
+                let Op::Write(offset, data) = op else { continue };
+                if rng.below(4) < keep {
+                    let len = if rng.below(8) == 0 { data.len() / 512 / 2 * 512 } else { data.len() };
+                    dev.write_at(&data[..len], *offset).unwrap();
+                }
             }
-            for (path, content) in step {
-                match content {
-                    Some(content) => state.insert(path.clone(), *content),
-                    None => state.remove(path),
-                };
+            let context = format!("seed {seed}, power cut after {cut} of {} operations", log.len());
+            if let Err(report) = fsck(&crashed) {
+                panic!("{context}: {report}");
             }
-            matches = i >= least && found == state;
+            // The other files never change, so reading them once in a while will do.
+            let all = round + 1 == at.len();
+            let dev: Arc<dyn BlockDevice> = Arc::new(dev);
+            let found = checksums(if all {
+                model_of(&dev)
+            } else {
+                let vol = open(dev).open_volume(0).unwrap();
+                let mut model = Model::from([("/top".into(), None)]);
+                snapshot(&vol, vol.lookup(vol.root(), "top").unwrap().id, "/top", &mut model);
+                model
+            });
+            let mut state = state.clone();
+            state.retain(|path, _| all || path.starts_with("/top"));
+            let least = steps.iter().rposition(|s| s.2.is_some_and(|end| end <= cut)).unwrap_or(0);
+            let mut matches = found == state && least == 0;
+            for (i, (step, began, _)) in steps.iter().enumerate() {
+                if matches || *began > cut {
+                    break;
+                }
+                for (path, content) in step {
+                    match content {
+                        Some(content) => state.insert(path.clone(), *content),
+                        None => state.remove(path),
+                    };
+                }
+                matches = i >= least && found == state;
+            }
+            assert!(matches, "{context}: not a state the volume was in after its last sync");
+            cuts += 1;
         }
-        assert!(matches, "{context}: not a state the volume was in after its last sync");
-        cuts += 1;
     }
-    for file in [path, before, crashed] {
+    for file in [path, before, base, crashed] {
         fs::remove_file(file).unwrap();
     }
     let commits = log.iter().filter(|op| matches!(op, Op::Write(0, _))).count();
