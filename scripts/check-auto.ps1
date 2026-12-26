@@ -79,13 +79,7 @@ try {
     $ErrorActionPreference = 'Stop'
     if ($LASTEXITCODE -eq 0 -or $text -notmatch 'another apfs program') { throw "not refused: $text" }
 
-    Write-Host '-- a disk that another program holds comes back'
     $id = (Get-CimInstance Win32_DiskDrive | Where-Object Index -EQ $number).PNPDeviceID
-    $other = Open-Disk $number
-    pnputil /remove-device $id | Write-Host
-    Wait-Log 'Windows wants to remove it' | Out-Null
-    $drive = Wait-Drive 'reading and writing'
-    $other.Close()
 
     Write-Host '-- safe removal saves and closes first'
     [IO.File]::WriteAllText("$drive\second.txt", 'second')
@@ -114,6 +108,16 @@ try {
         Mount-DiskImage $Vhd | Out-Null
         $drive = Wait-Drive 'reading and writing'
     }
+
+    Write-Host '-- a disk that another program holds comes back'
+    $number = (Get-DiskImage $Vhd).Number
+    $id = (Get-CimInstance Win32_DiskDrive | Where-Object Index -EQ $number).PNPDeviceID
+    $other = Open-Disk $number
+    # After this Windows wants a restart before it removes this disk again.
+    pnputil /remove-device $id | Write-Host
+    Wait-Log 'Windows wants to remove it' | Out-Null
+    $drive = Wait-Drive 'reading and writing'
+    $other.Close()
 
     Write-Host '-- unplugging without warning'
     Dismount-DiskImage $Vhd | Out-Null
