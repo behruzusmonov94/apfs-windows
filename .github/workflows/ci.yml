@@ -165,6 +165,45 @@ jobs:
             scripts/apfs.exe
             scripts/try-disk.ps1
 
+  # On a fresh computer, where WinFsp is not installed yet.
+  installer:
+    needs: windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: apfs-windows
+          path: built
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+          path: images
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          # Only an unmodified release may be passed on.
+          Invoke-WebRequest https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi -OutFile winfsp.msi
+          $hash = (Get-FileHash winfsp.msi).Hash
+          if ($hash -ne '36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19') { throw "wrong checksum: $hash" }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DVersion=$version" "/DApfs=$PWD\built\apfs.exe" "/DWinFsp=$PWD\winfsp.msi" installer\apfs.iss
+          Get-FileHash target\apfs-windows-setup.exe
+      - name: Install, update and uninstall
+        shell: powershell # the version that comes with Windows
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = (Get-ChildItem images -Directory -Filter 'false-*' | Select-Object -First 1).FullName
+          python scripts\make-vhd.py "$dir\test.dmg" installer.vhd
+          .\scripts\check-installer.ps1 -Setup target\apfs-windows-setup.exe -Vhd installer.vhd
+          exit 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apfs-windows-setup
+          path: target/apfs-windows-setup.exe
+
   check-written:
     needs: windows
     runs-on: macos-15-intel # the ARM ones are often unavailable

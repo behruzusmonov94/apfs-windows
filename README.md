@@ -8,7 +8,18 @@ Windows drive, for reading or also for writing, works and has passed a first tes
 on a USB SSD. Writing is experimental in every form. Use it only on
 disks that hold nothing you need.
 
-## Opening an SSD as a Windows drive
+## Installing on Windows
+
+Run `apfs-windows-setup.exe` (64-bit Windows 10 or 11 on Intel or AMD). It installs
+WinFsp if needed, and a service that opens APFS disks as drives when they are
+plugged in; see [Opening disks automatically](#opening-disks-automatically). CI
+builds it as the artifact `apfs-windows-setup`. It is not signed, so Windows may
+warn about an unknown publisher.
+
+Uninstall it in the Windows settings. WinFsp stays, since other programs may use
+it, and can be uninstalled there too.
+
+## Opening an SSD as a Windows drive by hand
 
 1. Install [WinFsp](https://github.com/winfsp/winfsp/releases).
 2. Open a terminal as Administrator and find the disk:
@@ -42,7 +53,8 @@ replaced by characters from the Unicode private-use area.
 
 ## Opening disks automatically
 
-With WinFsp installed, run once as Administrator:
+The installer turns this on. Without it, install WinFsp and run once as
+Administrator:
 
 ```
 apfs auto on
@@ -103,7 +115,7 @@ macOS (with `sudo`). If a disk has several volumes, choose one with
 | Writing to images from the command line | experimental |
 | Writing to disks from the command line (Windows) | experimental; passed a first test on a USB SSD |
 | Writable Windows drive (WinFsp) | experimental; passed a first test on a USB SSD |
-| Opening disks automatically on Windows | experimental, not yet tried on real hardware |
+| Opening disks automatically on Windows | experimental; tried on one USB SSD, for reading |
 | Snapshots, sealed system volumes, Fusion Drives | no |
 
 Internal disks of Macs with a T2 or Apple silicon chip cannot be read on another
@@ -146,7 +158,8 @@ names with letters newer than the Unicode tables used here.
   independent of APFS so that other filesystems (NTFS is planned) can share it
 - `crates/apfs-core`: the APFS driver
 - `crates/vfs-mount`: shows any `FileSystem` as a Windows drive through WinFsp
-- `crates/apfs-cli`: the `apfs` command
+- `crates/apfs-cli`: the `apfs` command and the Windows service
+- `installer`: the Windows installer (Inno Setup)
 
 ## Development
 
@@ -164,7 +177,8 @@ attached disk, compares every file again, writes to an
 image and to an attached virtual disk on Windows, from the command line and
 through a writable drive, and checks the results on macOS. It also plugs a
 virtual disk in and out while the automatic service runs. Sleeping is only
-tested without Windows, by changing an image behind the driver's back.
+tested without Windows, by changing an image behind the driver's back. The
+installer is tried on a computer without WinFsp: install, update, uninstall.
 
 The driver is written from Apple's published *Apple File System Reference*.
 Please do not copy code from GPL projects such as `apfs-fuse` or `linux-apfs-rw`.
@@ -175,4 +189,4 @@ MIT or Apache-2.0, at your option.
 
 Mounting uses WinFsp - Windows File System Proxy, Copyright (C) Bill
 Zissimopoulos, <https://github.com/winfsp/winfsp>, under its exception for
-open-source software. WinFsp is installed separately.
+open-source software. The installer contains its unmodified release.
