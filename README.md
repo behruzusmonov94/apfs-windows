@@ -10,9 +10,10 @@ disks that hold nothing you need.
 
 ## Installing on Windows
 
-Run `apfs-windows-setup.exe` (64-bit Windows 10 or 11 on Intel or AMD). It installs
+Download `apfs-windows-setup.exe` from the
+[releases](https://github.com/behruzusmonov94/apfs-windows/releases) and run it (64-bit Windows 10 or 11 on Intel or AMD). It installs
 WinFsp if needed, and from then on APFS disks open as drives when they are plugged
-in. CI builds it as the artifact `apfs-windows-setup`. It is not signed, so Windows
+in. It is not signed, so Windows
 may warn about an unknown publisher.
 
 An icon next to the clock, perhaps behind the `^` arrow, shows the connected disks:
