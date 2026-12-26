@@ -4,8 +4,8 @@ A fast, open-source APFS driver in Rust. The goal: format an external SSD as
 APFS on a Mac and use it on Windows like any other drive.
 
 **Status: early.** Reading works from the command line. Opening a disk as a
-Windows drive, for reading or also for writing, is implemented but has not been
-tried on real hardware yet. Writing is experimental in every form. Use it only on
+Windows drive, for reading or also for writing, works and has passed a first test
+on a USB SSD. Writing is experimental in every form. Use it only on
 disks that hold nothing you need.
 
 ## Opening an SSD as a Windows drive
@@ -74,10 +74,10 @@ macOS (with `sudo`). If a disk has several volumes, choose one with
 | Sparse files, clones, hard links, symlinks | yes |
 | Compressed files (zlib, LZVN, LZFSE) | yes |
 | Encrypted (FileVault) volumes | planned |
-| Read-only drive on Windows (WinFsp) | implemented, not yet tried on real hardware |
+| Read-only drive on Windows (WinFsp) | yes; tried on one USB SSD so far |
 | Writing to images from the command line | experimental |
 | Writing to disks from the command line (Windows) | experimental; passed a first test on a USB SSD |
-| Writable Windows drive (WinFsp) | experimental, not yet tried on real hardware |
+| Writable Windows drive (WinFsp) | experimental; passed a first test on a USB SSD |
 | Snapshots, sealed system volumes, Fusion Drives | no |
 
 Internal disks of Macs with a T2 or Apple silicon chip cannot be read on another
