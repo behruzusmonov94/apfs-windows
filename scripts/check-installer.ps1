@@ -22,7 +22,10 @@ function Test-RawPath($wanted) {
 }
 
 function Install {
-    $p = Start-Process $Setup '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=setup.log' -Wait -PassThru
+    # Not -Wait: that would also wait for the icon, which stays.
+    $p = Start-Process $Setup '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=setup.log' -PassThru
+    $p.Handle | Out-Null # or else there is no exit code
+    if (-not $p.WaitForExit(180000)) { Get-Content setup.log | Write-Host; throw 'setup does not end' }
     if ($p.ExitCode -ne 0) { Get-Content setup.log | Write-Host; throw "setup ended with $($p.ExitCode)" }
     if ((Get-Service ApfsAuto).Status -ne 'Running') { throw 'the service does not run' }
 }
