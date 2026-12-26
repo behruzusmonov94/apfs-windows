@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "apfs-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "apfs-core",
  "apfs-status",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "apfs-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "caseless",
  "flate2",
@@ -92,11 +92,11 @@ dependencies = [
 
 [[package]]
 name = "apfs-status"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "apfs-tray"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "apfs-status",
  "windows-sys 0.59.0",
@@ -523,7 +523,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vfs-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "quick_cache",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "vfs-mount"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "apfs-core",
  "sha2",

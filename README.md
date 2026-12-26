@@ -194,6 +194,10 @@ tested without Windows, by changing an image behind the driver's back. The
 installer is tried on a computer without WinFsp, with the icon's commands: install,
 allow changes, eject, update, uninstall.
 
+A disk is also filled up and unplugged again and again while programs write to it.
+On macOS, 40,000 files go onto a 2 TB disk, and the power is cut at random moments.
+Apple's `fsck_apfs` checks the disks after all of this.
+
 The driver is written from Apple's published *Apple File System Reference*.
 Please do not copy code from GPL projects such as `apfs-fuse` or `linux-apfs-rw`.
 
