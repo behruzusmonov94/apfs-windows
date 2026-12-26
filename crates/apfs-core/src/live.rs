@@ -7,7 +7,7 @@
 use std::{
     cmp::Ordering,
     io,
-    sync::{Arc, Mutex, MutexGuard, RwLock},
+    sync::{Arc, Condvar, Mutex, MutexGuard, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -27,13 +27,20 @@ use crate::{
 /// Files from this size on are replaced in several steps.
 const LARGE: u64 = 256 << 20;
 
+/// In case nobody says that the computer woke up again.
+const MAX_PAUSE: Duration = Duration::from_secs(30);
+
 const COMMIT_AFTER: Duration = Duration::from_secs(3);
 
 struct State {
     /// None once not even reading is possible.
     writer: Option<Writer>,
     /// Set for good after a failure that lost changes, with its cause.
-    failed: Option<String>,
+    failed: Option<(io::ErrorKind, String)>,
+    /// Since when everything waits for [`LiveVolume::resume`].
+    paused: Option<Instant>,
+    /// Another computer may have changed the disk; look before using it.
+    verify: bool,
     /// When the oldest pending change was made.
     pending_since: Option<Instant>,
 }
@@ -42,6 +49,7 @@ pub(crate) struct Shared {
     dev: Arc<dyn BlockDevice>,
     index: usize,
     state: Mutex<State>,
+    resumed: Condvar,
     /// Held for reading while file contents are read without holding `state`, so
     /// that their blocks cannot be freed and used again. Locked after `state`.
     contents: RwLock<()>,
@@ -54,7 +62,7 @@ fn unusable() -> Error {
 impl State {
     fn check(&self) -> Result<()> {
         match &self.failed {
-            Some(cause) => Err(io::Error::new(io::ErrorKind::ReadOnlyFilesystem, cause.clone()).into()),
+            Some((kind, cause)) => Err(io::Error::new(*kind, cause.clone()).into()),
             None => Ok(()),
         }
     }
@@ -62,7 +70,27 @@ impl State {
 
 impl Shared {
     fn lock(&self) -> Result<MutexGuard<'_, State>> {
-        self.state.lock().map_err(|_| unusable())
+        let mut state = self.state.lock().map_err(|_| unusable())?;
+        while let Some(since) = state.paused {
+            let left = MAX_PAUSE.saturating_sub(since.elapsed());
+            if left.is_zero() {
+                state.paused = None;
+            } else {
+                state = self.resumed.wait_timeout(state, left).map_err(|_| unusable())?.0;
+            }
+        }
+        if state.verify {
+            let found = Container::open(self.dev.clone())?.xid;
+            state.verify = false;
+            if state.writer.as_ref().is_some_and(|w| w.last_transaction() != found) {
+                // Everything known about the disk is outdated, so not even reading is safe.
+                state.writer = None;
+                state.pending_since = None;
+                let cause = "the disk was changed by another computer while this one slept".into();
+                state.failed = Some((io::ErrorKind::StaleNetworkFileHandle, cause));
+            }
+        }
+        Ok(state)
     }
 
     pub fn scan(&self, position: &dyn Fn(&[u8]) -> Ordering, visit: &mut Visit<'_>) -> Result<()> {
@@ -136,7 +164,7 @@ impl Shared {
 
     /// Goes back to what is on disk and refuses further changes.
     fn give_up(&self, state: &mut State, cause: &Error) {
-        state.failed = Some(cause.to_string());
+        state.failed = Some((io::ErrorKind::ReadOnlyFilesystem, cause.to_string()));
         state.pending_since = None;
         state.writer = None;
         state.writer = Container::open(self.dev.clone()).and_then(|c| Writer::open(Arc::new(c), self.index)).ok();
@@ -144,12 +172,27 @@ impl Shared {
 
     fn sync(&self, only_older_than: Duration) -> Result<()> {
         let mut state = self.lock()?;
+        self.sync_locked(&mut state, only_older_than)
+    }
+
+    fn sync_locked(&self, state: &mut State, only_older_than: Duration) -> Result<()> {
         state.check()?;
         if state.pending_since.is_some_and(|t| t.elapsed() >= only_older_than) {
             let _exclusive = self.contents.write().map_err(|_| unusable())?;
-            self.commit(&mut state)?;
+            self.commit(state)?;
         }
         Ok(())
+    }
+
+    fn has_failed(&self) -> bool {
+        self.state.lock().map_or(true, |s| s.failed.is_some())
+    }
+
+    fn resume(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.paused = None;
+        }
+        self.resumed.notify_all();
     }
 }
 
@@ -190,14 +233,23 @@ impl LiveVolume {
         let shared = Arc::new(Shared {
             dev: container.dev.clone(),
             index: volume,
-            state: Mutex::new(State { writer: Some(writer), failed: None, pending_since: None }),
+            state: Mutex::new(State {
+                writer: Some(writer),
+                failed: None,
+                paused: None,
+                verify: false,
+                pending_since: None,
+            }),
+            resumed: Condvar::new(),
             contents: RwLock::new(()),
         });
         let weak = Arc::downgrade(&shared);
         thread::spawn(move || {
             while let Some(shared) = weak.upgrade() {
-                if let Err(e) = shared.sync(COMMIT_AFTER) {
-                    return on_failure(e);
+                match shared.sync(COMMIT_AFTER) {
+                    // Without a failure the disk is just not ready yet after sleeping.
+                    Err(e) if shared.has_failed() => return on_failure(e),
+                    _ => {}
                 }
                 drop(shared);
                 thread::sleep(Duration::from_millis(500));
@@ -205,6 +257,21 @@ impl LiveVolume {
         });
         let reader = Volume::new(container, info, Source::Live(shared.clone()));
         Ok(Self { shared, reader })
+    }
+
+    /// Saves everything and holds back all further use until [`LiveVolume::resume`],
+    /// for when the computer goes to sleep. The disk may be used elsewhere meanwhile;
+    /// if that changed it, this volume fails instead of damaging it.
+    pub fn pause(&self) -> Result<()> {
+        let mut state = self.shared.lock()?;
+        let result = self.shared.sync_locked(&mut state, Duration::ZERO);
+        state.paused = Some(Instant::now());
+        state.verify = true;
+        result
+    }
+
+    pub fn resume(&self) {
+        self.shared.resume();
     }
 
     pub fn info(&self) -> &VolumeInfo {
@@ -301,6 +368,7 @@ impl WritableFileSystem for LiveVolume {
 
 impl Drop for LiveVolume {
     fn drop(&mut self) {
+        self.shared.resume();
         // Callers that want to know about errors call `sync` themselves.
         let _ = self.shared.sync(Duration::ZERO);
     }

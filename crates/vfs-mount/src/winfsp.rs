@@ -279,6 +279,11 @@ pub struct Mount {
     pub visible_to_all: bool,
 }
 
+/// Fails with a helpful message if WinFsp cannot be used.
+pub fn check_installed() -> Result<()> {
+    Api::load().map(drop)
+}
+
 /// First unused drive letter from E: on.
 pub fn first_free_drive() -> Option<String> {
     // SAFETY: no preconditions.
@@ -323,6 +328,14 @@ impl Mount {
         Ok(mount)
     }
 
+    /// Has Windows hand over what open files still have in its cache.
+    pub fn flush(&self) {
+        let drive = format!(r"\\.\{}", self.drive);
+        if let Ok(volume) = File::options().read(true).write(true).open(drive) {
+            let _ = volume.sync_all();
+        }
+    }
+
     pub fn drive(&self) -> &str {
         &self.drive
     }
@@ -331,11 +344,7 @@ impl Mount {
 impl Drop for Mount {
     fn drop(&mut self) {
         if self.state.view.writer().is_some() {
-            // Have Windows hand over what open files still have in its cache.
-            let drive = format!(r"\\.\{}", self.drive);
-            if let Ok(volume) = File::options().read(true).write(true).open(drive) {
-                let _ = volume.sync_all();
-            }
+            self.flush();
         }
         // SAFETY: `fs` is valid; each of these is allowed whether or not the
         // dispatcher runs or a mount point is set.

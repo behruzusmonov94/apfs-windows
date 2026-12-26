@@ -213,6 +213,11 @@ impl Writer {
         self.broken
     }
 
+    /// The transaction that this writer's changes come after.
+    pub(crate) fn last_transaction(&self) -> u64 {
+        self.env.container.xid
+    }
+
     pub(crate) fn is_dirty(&self) -> bool {
         self.files.is_dirty() || self.extents.is_dirty()
     }

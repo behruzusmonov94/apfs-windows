@@ -1,7 +1,11 @@
+#[cfg(windows)]
+mod auto;
 mod change;
 mod copy;
 #[cfg(windows)]
 mod mount;
+#[cfg(windows)]
+mod watch;
 
 use std::{
     io::{self, Write},
@@ -101,6 +105,12 @@ enum Command {
     /// Find connected disks that contain APFS volumes (run as Administrator)
     #[cfg(windows)]
     Disks,
+    /// Open APFS disks by themselves whenever they are plugged in (run as Administrator)
+    #[cfg(windows)]
+    Auto {
+        #[command(subcommand)]
+        action: auto::Auto,
+    },
     /// Open a volume as a drive until Ctrl+C is pressed
     #[cfg(windows)]
     #[command(after_help = vfs_mount::WINFSP_NOTICE)]
@@ -208,6 +218,13 @@ fn run(command: Command) -> Result<bool> {
         Command::Mv { target, path, new_path } => change::mv(&target, &path, &new_path)?,
         #[cfg(windows)]
         Command::Disks => mount::disks(&mut out)?,
+        #[cfg(windows)]
+        Command::Auto { action } => {
+            // The service prints from other threads for as long as it runs.
+            drop(out);
+            auto::run(action, &mut io::stdout())?;
+            return Ok(true);
+        }
         #[cfg(windows)]
         Command::Mount { target, drive, write } => mount::run(&target, drive, write)?,
     }

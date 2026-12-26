@@ -68,7 +68,7 @@ pub fn open_for_writing(target: &Target) -> Result<FileDevice> {
 
 #[cfg(windows)]
 fn open_real_disk(source: &Source) -> Result<FileDevice> {
-    FileDevice::open_disk_for_writing(&source.disk)
+    FileDevice::open_disk(&source.disk, true)
 }
 
 #[cfg(not(windows))]

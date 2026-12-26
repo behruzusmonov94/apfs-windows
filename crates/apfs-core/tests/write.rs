@@ -936,3 +936,37 @@ fn live_volume_goes_back_when_the_disk_fails() {
     }
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn live_volume_notices_changes_made_elsewhere() {
+    let path = container_file(false, "live-elsewhere");
+    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_image_for_writing(&path).unwrap());
+    let (tell, told) = std::sync::mpsc::channel();
+    let live = LiveVolume::open(open(dev.clone()), 0, move |e| tell.send(e.to_string()).unwrap()).unwrap();
+    let root = live.root();
+    let id = live.create(root, "ours", false).unwrap();
+    live.write(id, 0, b"ours").unwrap();
+    // Sleeping saves everything, and nothing happens until waking up.
+    live.pause().unwrap();
+    assert!(model_of(&dev).contains_key("/ours"));
+    thread::scope(|s| {
+        let create = s.spawn(|| live.create(root, "after waking up", true));
+        thread::sleep(Duration::from_millis(300));
+        assert!(!create.is_finished());
+        live.resume();
+        create.join().unwrap().unwrap();
+    });
+
+    live.pause().unwrap();
+    let mut other = writer(&dev);
+    other.create_file(root, "theirs").unwrap();
+    other.commit().unwrap();
+    let expected = model_of(&dev);
+    live.resume();
+    assert!(live.write(id, 0, b"lost").is_err() && live.read_dir(root).is_err());
+    assert!(told.recv_timeout(Duration::from_secs(5)).unwrap().contains("another computer"));
+    drop(live);
+    fsck(&path).unwrap();
+    assert_same(&model_of(&dev), &expected);
+    fs::remove_file(path).unwrap();
+}

@@ -4,7 +4,7 @@ use vfs_core::{read_partitions, BlockCache, BlockDevice, Error, Result, Slice};
 
 use crate::{
     btree::{Resolver, Tree},
-    bytes::{slice, text, u32_at, u64_at},
+    bytes::{slice, text, u16_at, u32_at, u64_at},
     volume::{Source, Volume},
 };
 
@@ -39,6 +39,9 @@ pub fn find_containers(dev: Arc<dyn BlockDevice>) -> Result<Vec<Container>> {
         .collect()
 }
 
+/// None, system, user, data and backup; not recovery, preboot, swap and others.
+const SHOWN_ROLES: [u16; 5] = [0, 1, 2, 1 << 6, 6 << 6];
+
 pub struct Container {
     pub(crate) dev: Arc<dyn BlockDevice>,
     cache: BlockCache,
@@ -58,6 +61,10 @@ pub struct VolumeInfo {
     pub encrypted: bool,
     pub sealed: bool,
     pub case_sensitive: bool,
+    /// Stays the same when the volume is renamed or changed.
+    pub uuid: [u8; 16],
+    /// Whether this is a helper volume that macOS hides from the user.
+    pub hidden: bool,
     pub files: u64,
     pub directories: u64,
     pub used_bytes: u64,
@@ -105,6 +112,11 @@ impl Container {
         Ok(container)
     }
 
+    /// Number of the last change to the container, by any driver.
+    pub fn transaction(&self) -> u64 {
+        self.xid
+    }
+
     pub fn block_size(&self) -> u32 {
         self.block_size
     }
@@ -134,6 +146,8 @@ impl Container {
             encrypted: u64_at(&sb, 264)? & FS_UNENCRYPTED == 0,
             sealed: incompat & INCOMPAT_SEALED != 0,
             case_sensitive: incompat & INCOMPAT_CASE_INSENSITIVE == 0,
+            uuid: slice(&sb, 240, 16)?.try_into().unwrap(),
+            hidden: !SHOWN_ROLES.contains(&u16_at(&sb, 964)?),
             files: u64_at(&sb, 184)?,
             directories: u64_at(&sb, 192)?,
             used_bytes: u64_at(&sb, 88)?.saturating_mul(self.block_size as u64),

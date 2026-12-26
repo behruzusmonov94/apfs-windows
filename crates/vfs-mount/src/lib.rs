@@ -8,7 +8,7 @@ pub mod view;
 mod winfsp;
 
 #[cfg(windows)]
-pub use winfsp::{first_free_drive, Mount};
+pub use winfsp::{check_installed, first_free_drive, Mount};
 
 /// Shown to users, as WinFsp's licence exception for open-source software requires.
 pub const WINFSP_NOTICE: &str =

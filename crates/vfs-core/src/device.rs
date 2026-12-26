@@ -23,8 +23,39 @@ pub struct FileDevice {
     size: u64,
     /// Raw devices only accept requests that are multiples of the sector size.
     align: u64,
-    /// Held for as long as a real disk is open for writing.
-    _lock: Option<File>,
+    /// Held for as long as a real disk is open through `open_disk`.
+    _lock: Option<Lock>,
+}
+
+#[cfg(windows)]
+type Lock = std::os::windows::io::OwnedHandle;
+#[cfg(not(windows))]
+type Lock = std::convert::Infallible;
+
+/// Disks cannot be opened exclusively, so a mutex with a name that all users
+/// and services share stands in for the lock. Windows drops it with its last
+/// handle, however the program ends.
+#[cfg(windows)]
+fn lock_disk(number: u32) -> Result<Lock> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS},
+        System::Threading::CreateMutexW,
+    };
+    let name: Vec<u16> = format!("Global\\apfs-disk-{number}\0").encode_utf16().collect();
+    // SAFETY: the name is NUL-terminated; a returned handle is ours to close.
+    let (lock, error) = unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        let error = io::Error::last_os_error();
+        ((!handle.is_null()).then(|| OwnedHandle::from_raw_handle(handle)), error)
+    };
+    let code = error.raw_os_error().unwrap_or(0) as u32;
+    match lock {
+        Some(lock) if code != ERROR_ALREADY_EXISTS => Ok(lock),
+        // Denied means that it exists, but belongs to the background service.
+        None if code != ERROR_ACCESS_DENIED => Err(error.into()),
+        _ => Err(crate::Error::unsupported("another apfs program is using this disk (see `apfs auto status`)")),
+    }
 }
 
 /// Covers both 512-byte and 4K-sector drives.
@@ -44,23 +75,22 @@ impl FileDevice {
         }
     }
 
-    /// Opens a real disk for writing, such as `\\.\PhysicalDrive1`.
+    /// Opens a real disk such as `\\.\PhysicalDrive1`, and keeps every other
+    /// program of this project that uses this function off it.
     ///
     /// Windows itself refuses writes to parts of the disk that it has mounted.
     /// Other systems are not supported: macOS keeps its own state for every APFS
     /// disk that is plugged in, and writing behind its back could destroy data.
     #[cfg(windows)]
-    pub fn open_disk_for_writing(path: impl AsRef<Path>) -> Result<Self> {
+    pub fn open_disk(path: impl AsRef<Path>, write: bool) -> Result<Self> {
         let path = path.as_ref();
         let name = path.to_string_lossy().to_ascii_lowercase();
         let number = name.strip_prefix(r"\\.\physicaldrive").and_then(|n| n.parse::<u32>().ok());
         let Some(number) = number else {
             return Err(crate::Error::unsupported(r"writing to anything but \\.\PhysicalDriveN"));
         };
-        // Disks cannot be opened exclusively, so a file stands in for the lock.
-        let lock = File::create(std::env::temp_dir().join(format!("apfs-disk{number}.lock")))?;
-        lock.try_lock().map_err(|_| crate::Error::unsupported("another apfs program is writing to this disk"))?;
-        let file = File::options().read(true).write(true).open(path)?;
+        let lock = lock_disk(number)?;
+        let file = File::options().read(true).write(write).open(path)?;
         let size = raw_device_size(&file)?;
         Ok(Self { file, size, align: RAW_ALIGN, _lock: Some(lock) })
     }

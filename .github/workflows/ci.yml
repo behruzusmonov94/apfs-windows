@@ -132,6 +132,19 @@ jobs:
           $file.SetLength($file.Length - 512)
           $file.Close()
           Move-Item $vhd live-disk.dmg
+      - name: Open disks automatically
+        shell: powershell # the version that comes with Windows
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = (Get-ChildItem images -Directory -Filter 'false-*' | Select-Object -First 1).FullName
+          $vhd = "$PWD\auto.vhd"
+          python scripts\make-vhd.py "$dir\test.dmg" $vhd
+          .\scripts\check-auto.ps1 -Apfs target\release\apfs.exe -Vhd $vhd
+          $file = [IO.File]::OpenWrite($vhd)
+          $file.SetLength($file.Length - 512)
+          $file.Close()
+          Move-Item $vhd auto.dmg
+          exit 0
       - uses: actions/upload-artifact@v4
         with:
           name: written
@@ -139,6 +152,7 @@ jobs:
             written.dmg
             written-disk.dmg
             live.dmg
+            auto.dmg
             live.txt
             live-disk.dmg
             live-disk.txt
@@ -185,3 +199,12 @@ jobs:
             found=$(find mnt-$name/windows -type f ! -name last.txt | wc -l)
             test "$found" -eq "$(grep -vc 'windows/last.txt$' $name.txt)"
           done
+      - name: Check the disk that was opened automatically
+        run: |
+          part=$(hdiutil attach auto.dmg -readonly -nomount | awk '/Apple_APFS/ {print $1; exit}')
+          /sbin/fsck_apfs -n -W "$part"
+          hdiutil detach "$part"
+          mkdir mnt-auto
+          hdiutil attach auto.dmg -readonly -nobrowse -mountpoint mnt-auto
+          test "$(cat mnt-auto/first.txt mnt-auto/second.txt mnt-auto/third.txt)" = firstsecondthird
+          test ! -e mnt-auto/no.txt
