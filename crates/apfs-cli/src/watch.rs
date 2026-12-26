@@ -21,10 +21,11 @@ use vfs_core::{BlockDevice, Error, FileDevice, Result};
 use windows_sys::Win32::{
     Devices::DeviceAndDriverInstallation::{
         CM_Register_Notification, CM_Unregister_Notification, CM_NOTIFY_ACTION,
-        CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL, CM_NOTIFY_ACTION_DEVICEQUERYREMOVE,
-        CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED, CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE, CM_NOTIFY_EVENT_DATA,
-        CM_NOTIFY_FILTER, CM_NOTIFY_FILTER_0, CM_NOTIFY_FILTER_0_0, CM_NOTIFY_FILTER_0_2,
-        CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE, CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE, CR_SUCCESS, HCMNOTIFICATION,
+        CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL, CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL,
+        CM_NOTIFY_ACTION_DEVICEQUERYREMOVE, CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED,
+        CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE, CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER, CM_NOTIFY_FILTER_0,
+        CM_NOTIFY_FILTER_0_0, CM_NOTIFY_FILTER_0_2, CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE,
+        CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE, CR_SUCCESS, HCMNOTIFICATION,
     },
     Foundation::{ERROR_CANCELLED, ERROR_SUCCESS, HANDLE, SYSTEMTIME},
     System::{
@@ -41,7 +42,8 @@ use windows_sys::Win32::{
 use crate::{auto::Settings, mount};
 
 pub enum Event {
-    DisksChanged,
+    DiskArrived,
+    DiskLeft,
     SettingsChanged,
     /// Windows wants to remove the disk and waits for the answer.
     Leaving {
@@ -78,6 +80,8 @@ pub fn log(text: &str) {
 
 struct Disk {
     instance: u64,
+    /// How often in a row it did not answer.
+    failures: u32,
     volumes: Vec<mount::Opened>,
     device: Weak<dyn BlockDevice>,
     /// Transactions of the containers when they were opened.
@@ -144,7 +148,14 @@ pub fn run(settings: Settings, events: Sender<Event>, received: Receiver<Event>)
 impl Watcher {
     fn handle(&mut self, event: Event) {
         match event {
-            Event::DisksChanged => self.look_soon(),
+            Event::DiskArrived => {
+                log("a disk was plugged in");
+                // It may be one that just left, and Windows does not always say that
+                // the removal is complete. A disk still on its way out keeps a moment.
+                self.leaving.retain(|_, (since, _)| since.elapsed() < Duration::from_secs(1));
+                self.look_soon();
+            }
+            Event::DiskLeft => self.look_soon(),
             Event::SettingsChanged => {
                 self.distrusted.clear();
                 self.said.clear();
@@ -157,13 +168,17 @@ impl Watcher {
                 self.look_soon();
             }
             Event::Leaving { path, closed } => {
+                log(&format!("{path}: Windows wants to remove it"));
                 if let Some(disk) = self.disks.remove(&path) {
                     let notification = close(&path, disk);
                     self.leaving.insert(path, (Instant::now(), notification));
                 }
                 let _ = closed.send(());
+                // In case it stays after all and nobody says so.
+                self.look_soon();
             }
             Event::Stayed(path) => {
+                log(&format!("{path}: stays, another program is using it"));
                 self.leaving.remove(&path);
                 self.look_soon();
             }
@@ -205,7 +220,7 @@ impl Watcher {
     /// Looks at once and again a little later, since new disks take a moment.
     fn look_soon(&mut self) {
         let now = Instant::now();
-        self.looks = [0, 1, 3, 8].map(|s| now + Duration::from_secs(s)).to_vec();
+        self.looks = [0, 1, 3, 8, 15, 25, 40].map(|s| now + Duration::from_secs(s)).to_vec();
     }
 
     fn close(&mut self, path: &str) {
@@ -226,13 +241,13 @@ impl Watcher {
             self.compare_read_only();
         }
         self.leaving.retain(|_, (since, _)| since.elapsed() < PATIENCE);
+        self.close_vanished();
         for (path, device) in mount::physical_drives() {
             if self.disks.contains_key(&path) || self.leaving.contains_key(&path) {
                 continue;
             }
-            // Many disks have nothing to do with APFS.
-            let Ok(device) = device else { continue };
-            let found = match find_containers(Arc::new(device)) {
+            let found = match device.and_then(|d| find_containers(Arc::new(d))) {
+                // Many disks have nothing to do with APFS.
                 Ok(found) if found.is_empty() => continue,
                 Ok(found) => found,
                 Err(e) => {
@@ -279,6 +294,7 @@ impl Watcher {
         let device: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_disk(path, write)?);
         let mut disk = Disk {
             instance,
+            failures: 0,
             volumes: Vec::new(),
             device: Arc::downgrade(&device),
             transactions: Vec::new(),
@@ -325,6 +341,23 @@ impl Watcher {
             return Err(Error::unsupported("no volume could be opened"));
         }
         Ok(Some(disk))
+    }
+
+    /// Closes disks that no longer answer, in case Windows did not say that they are
+    /// gone. One failure is not enough: a disk may need a moment after sleeping.
+    fn close_vanished(&mut self) {
+        let mut vanished = Vec::new();
+        for (path, disk) in &mut self.disks {
+            let answers = disk.device.upgrade().is_some_and(|d| d.read_at(&mut [0; 4096], 0).is_ok());
+            disk.failures = if answers { 0 } else { disk.failures + 1 };
+            if disk.failures >= 3 {
+                vanished.push(path.clone());
+            }
+        }
+        for path in vanished {
+            log(&format!("{path}: does not answer any more"));
+            self.close(&path);
+        }
     }
 
     /// Reopens read-only disks that another computer changed while this one slept.
@@ -431,7 +464,8 @@ unsafe extern "system" fn on_device(
         let _ = context.events.send(event);
     };
     match (&context.path, action) {
-        (None, CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL) => send(Event::DisksChanged),
+        (None, CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL) => send(Event::DiskArrived),
+        (None, CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL) => send(Event::DiskLeft),
         (Some(path), CM_NOTIFY_ACTION_DEVICEQUERYREMOVE) => {
             let (closed, wait) = channel();
             send(Event::Leaving { path: path.clone(), closed });

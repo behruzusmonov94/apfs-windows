@@ -41,6 +41,18 @@ function Wait-Drive($access) {
     return $drive
 }
 
+# PowerShell itself cannot open disks.
+Add-Type -Namespace Win32 -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(
+    string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+'@
+function Open-Disk($number) {
+    $handle = [Win32.Native]::CreateFileW("\\.\PhysicalDrive$number", 2147483648, 3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
+    if ($handle.IsInvalid) { throw 'could not open the disk' }
+    return $handle
+}
+
 function Wait-Gone($drive) {
     for ($i = 0; $i -lt 40 -and (Test-Path "$drive\"); $i++) { Start-Sleep -Milliseconds 250 }
     if (Test-Path "$drive\") { throw "$drive is still there" }
@@ -67,8 +79,15 @@ try {
     $ErrorActionPreference = 'Stop'
     if ($LASTEXITCODE -eq 0 -or $text -notmatch 'another apfs program') { throw "not refused: $text" }
 
-    Write-Host '-- safe removal saves and closes first'
+    Write-Host '-- a disk that another program holds comes back'
     $id = (Get-CimInstance Win32_DiskDrive | Where-Object Index -EQ $number).PNPDeviceID
+    $other = Open-Disk $number
+    pnputil /remove-device $id | Write-Host
+    Wait-Log 'Windows wants to remove it' | Out-Null
+    $drive = Wait-Drive 'reading and writing'
+    $other.Close()
+
+    Write-Host '-- safe removal saves and closes first'
     [IO.File]::WriteAllText("$drive\second.txt", 'second')
     pnputil /remove-device $id | Write-Host
     if ($LASTEXITCODE -ne 0) { throw 'Windows could not remove the disk' }
@@ -82,6 +101,19 @@ try {
     if ([IO.File]::ReadAllText("$drive\second.txt") -ne 'second') { throw 'the last change is missing' }
     [IO.File]::WriteAllText("$drive\third.txt", 'third')
     Start-Sleep 6
+
+    Write-Host '-- plugged in and out quickly'
+    foreach ($i in 1..4) {
+        $number = (Get-DiskImage $Vhd).Number
+        $id = (Get-CimInstance Win32_DiskDrive | Where-Object Index -EQ $number).PNPDeviceID
+        pnputil /remove-device $id | Out-Null
+        Dismount-DiskImage $Vhd | Out-Null
+        Mount-DiskImage $Vhd | Out-Null
+        $drive = Wait-Drive 'reading and writing'
+        Dismount-DiskImage $Vhd | Out-Null
+        Mount-DiskImage $Vhd | Out-Null
+        $drive = Wait-Drive 'reading and writing'
+    }
 
     Write-Host '-- unplugging without warning'
     Dismount-DiskImage $Vhd | Out-Null
