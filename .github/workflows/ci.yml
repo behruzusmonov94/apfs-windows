@@ -15,7 +15,8 @@ jobs:
       - run: rustup toolchain install stable --profile minimal -c clippy -c rustfmt
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      # The heavy ones run in the job below, since they would slow the others down.
+      - run: cargo test --workspace -- --skip many_files --skip power_cuts_during_use
       - name: Make an empty disk for the Windows job to write to
         run: |
           mkdir target/tmp/empty
@@ -29,6 +30,14 @@ jobs:
             target/tmp/*/manifest.txt
             target/tmp/empty/empty.dmg
           retention-days: 1
+
+  macos-heavy:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test -p apfs-core --test write -- --nocapture power_cuts_during_use
+      - run: cargo test -p apfs-core --test large -- --nocapture
 
   windows:
     needs: macos
