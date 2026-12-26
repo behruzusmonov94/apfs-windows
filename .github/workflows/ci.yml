@@ -213,8 +213,44 @@ jobs:
           name: apfs-windows-setup
           path: target/apfs-windows-setup.exe
 
-  check-written:
+  # Unplugs a disk again and again while programs write to it.
+  rough:
     needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: apfs-windows
+          path: built
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+          path: images
+      - run: choco install winfsp -y --no-progress
+      - name: Fill a drive and unplug it while writing
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PYTHONUTF8 = 1
+          python scripts\make-vhd.py images\empty\empty.dmg rough.vhd
+          python scripts\check-rough.py built\apfs.exe rough.vhd Empty rough.txt
+          $file = [IO.File]::OpenWrite("$PWD\rough.vhd")
+          $file.SetLength($file.Length - 512)
+          $file.Close()
+          Move-Item rough.vhd rough.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rough
+          path: |
+            rough.dmg
+            rough.txt
+          retention-days: 1
+
+  check-written:
+    needs: [windows, rough]
     runs-on: macos-15-intel # the ARM ones are often unavailable
     env:
       # The disks are plain copies; without this macOS guesses the format.
@@ -224,6 +260,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: written
+      - uses: actions/download-artifact@v4
+        with:
+          name: rough
       - name: Check what Windows wrote
         run: |
           mkdir mnt
@@ -259,3 +298,12 @@ jobs:
           hdiutil attach $RAW auto.dmg -readonly -nobrowse -mountpoint mnt-auto
           test "$(cat mnt-auto/first.txt mnt-auto/second.txt mnt-auto/third.txt)" = firstsecondthird
           test ! -e mnt-auto/no.txt
+      - name: Check the disk that was unplugged while writing
+        run: |
+          part=$(hdiutil attach $RAW rough.dmg -readonly -nomount | awk '/Apple_APFS/ {print $1; exit}')
+          /sbin/fsck_apfs -n -W "$part"
+          hdiutil detach "$part"
+          mkdir mnt-rough
+          hdiutil attach $RAW rough.dmg -readonly -nobrowse -mountpoint mnt-rough
+          cd mnt-rough
+          shasum -a 256 --quiet -c ../rough.txt

@@ -368,8 +368,13 @@ fn on_command(window: HWND, id: usize) {
     match id {
         TURN_ON => drop(with(|t| t.auto("on".into()))),
         HELP => ui::open(HOME),
-        // SAFETY: our own window.
-        HIDE => drop(unsafe { DestroyWindow(window) }),
+        HIDE => {
+            let Some(w) = with(|t| t.words) else { return };
+            if dialog(window, w.hide_ask, w.hide_text, Some((w.hide_yes, w.hide_no))) {
+                // SAFETY: our own window.
+                unsafe { DestroyWindow(window) };
+            }
+        }
         id if (LANGUAGE..LANGUAGE + ALL.len()).contains(&id) => {
             let words = &ALL[id - LANGUAGE];
             ui::set_language(words.code);

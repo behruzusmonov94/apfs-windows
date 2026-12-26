@@ -438,6 +438,168 @@ fn power_cuts_leave_old_or_new_state() {
     assert!(old > 0 && new > 0);
 }
 
+/// What one change did: new contents (by checksum) or `None` for a removed path.
+type Step = Vec<(String, Option<Option<u64>>)>;
+
+fn checksum(data: &[u8]) -> u64 {
+    let mut padded = data.to_vec();
+    padded.extend((data.len() as u64).to_le_bytes());
+    padded.resize(padded.len().next_multiple_of(4096), 0);
+    apfs_core::fletcher64(&padded)
+}
+
+fn checksums(model: Model) -> BTreeMap<String, Option<u64>> {
+    model.into_iter().map(|(path, data)| (path, data.map(|d| checksum(&d)))).collect()
+}
+
+/// Cuts the power while a mounted volume is in use. On an almost full disk, so
+/// that blocks freed by one commit are soon used again by the next ones. The
+/// disk must then be as it was after some change, and never lack synced ones.
+fn power_cuts_in_use(seed: u64, time: Duration) -> usize {
+    let path = container_file(false, &format!("power-live-{seed}"));
+    let mut rng = Rng(seed.wrapping_mul(0xA076_1D64_78BD_642F));
+    let image = || -> Arc<dyn BlockDevice> { Arc::new(FileDevice::open_image_for_writing(&path).unwrap()) };
+    {
+        let (_, free) = open(image()).open_volume(0).unwrap().space().unwrap();
+        let mut w = writer(&image());
+        let root = w.root();
+        let id = w.create_file(root, "filler").unwrap();
+        w.write(id, 0, &vec![7; (free - (24 << 20)) as usize]).unwrap();
+        w.commit().unwrap();
+    }
+    let before = path.with_extension("before");
+    fs::copy(&path, &before).unwrap();
+    let mut state = checksums(model_of(&image()));
+
+    let recorder =
+        Arc::new(Recorder { inner: FileDevice::open_image_for_writing(&path).unwrap(), log: Mutex::default() });
+    let position = || recorder.log.lock().unwrap().len();
+    let live = LiveVolume::open(open(recorder.clone()), 0, |e| panic!("{e}")).unwrap();
+    let top = live.create(live.root(), "top", true).unwrap();
+    live.sync().unwrap();
+    let ready = position();
+    let mut files: BTreeMap<String, (u64, Vec<u8>)> = BTreeMap::new();
+    state.insert("/top".into(), None);
+    // Each change with the length of the log before it, and after it if it is durable then.
+    let mut steps: Vec<(Step, usize, Option<usize>)> = Vec::new();
+    for n in 0..1200 {
+        let began = position();
+        let picked = (!files.is_empty()).then(|| files.keys().nth(rng.below(files.len())).unwrap().clone());
+        let mut durable = None;
+        let full = |p: &str| format!("/top/{p}");
+        let step = match (rng.below(12), picked) {
+            (0..=2, _) | (_, None) if files.len() < 40 => {
+                let name = format!("file{n}");
+                files.insert(name.clone(), (live.create(top, &name, false).unwrap(), Vec::new()));
+                vec![(full(&name), Some(Some(checksum(&[]))))]
+            }
+            (0..=6, Some(p)) => {
+                let (id, content) = files.get_mut(&p).unwrap();
+                let at = rng.below(content.len().min(300_000) + 5000);
+                let most = 1 << (4 + rng.below(15));
+                let len = 1 + rng.below(most);
+                let data = rng.bytes(len);
+                live.write(*id, at as u64, &data).unwrap();
+                content.resize(content.len().max(at + data.len()), 0);
+                content[at..at + data.len()].copy_from_slice(&data);
+                vec![(full(&p), Some(Some(checksum(content))))]
+            }
+            (7, Some(p)) => {
+                let (id, content) = files.get_mut(&p).unwrap();
+                content.resize(rng.below(400_000), 0);
+                live.set_size(*id, content.len() as u64).unwrap();
+                vec![(full(&p), Some(Some(checksum(content))))]
+            }
+            (8, Some(p)) => {
+                live.remove(top, &p).unwrap();
+                files.remove(&p);
+                vec![(full(&p), None)]
+            }
+            (9, Some(p)) => {
+                // Sometimes over another file, like programs that save safely.
+                let to = if rng.below(2) == 0 { format!("moved{n}") } else { files.keys().next().unwrap().clone() };
+                if to == p {
+                    vec![]
+                } else {
+                    live.rename(top, &p, top, &to, true).unwrap();
+                    let moved = files.remove(&p).unwrap();
+                    let sum = checksum(&moved.1);
+                    files.insert(to.clone(), moved);
+                    vec![(full(&p), None), (full(&to), Some(Some(sum)))]
+                }
+            }
+            _ => {
+                if rng.below(3) == 0 {
+                    live.sync().unwrap();
+                    durable = Some(position());
+                }
+                vec![]
+            }
+        };
+        steps.push((step, began, durable));
+    }
+    drop(live);
+    let log = std::mem::take(&mut *recorder.log.lock().unwrap());
+
+    let crashed = path.with_extension("crashed");
+    let mut cuts = 0;
+    let start = Instant::now();
+    while start.elapsed() < time {
+        let cut = ready + rng.below(log.len() - ready + 1);
+        let durable = log[..cut].iter().rposition(|op| matches!(op, Op::Flush)).unwrap_or(0);
+        fs::copy(&before, &crashed).unwrap();
+        let dev = FileDevice::open_image_for_writing(&crashed).unwrap();
+        let keep = rng.below(5);
+        for (i, op) in log[..cut].iter().enumerate() {
+            let Op::Write(offset, data) = op else { continue };
+            if i < durable || rng.below(4) < keep {
+                let torn = i >= durable && rng.below(8) == 0;
+                let len = if torn { data.len() / 512 / 2 * 512 } else { data.len() };
+                dev.write_at(&data[..len], *offset).unwrap();
+            }
+        }
+        let context = format!("seed {seed}, power cut after {cut} of {} operations", log.len());
+        if let Err(report) = fsck(&crashed) {
+            panic!("{context}: {report}");
+        }
+        let found = checksums(model_of(&(Arc::new(dev) as Arc<dyn BlockDevice>)));
+        let least = steps.iter().rposition(|s| s.2.is_some_and(|end| end <= cut)).unwrap_or(0);
+        let mut state = state.clone();
+        let mut matches = found == state && least == 0;
+        for (i, (step, began, _)) in steps.iter().enumerate() {
+            if matches || *began > cut {
+                break;
+            }
+            for (path, content) in step {
+                match content {
+                    Some(content) => state.insert(path.clone(), *content),
+                    None => state.remove(path),
+                };
+            }
+            matches = i >= least && found == state;
+        }
+        assert!(matches, "{context}: not a state the volume was in after its last sync");
+        cuts += 1;
+    }
+    for file in [path, before, crashed] {
+        fs::remove_file(file).unwrap();
+    }
+    let commits = log.iter().filter(|op| matches!(op, Op::Write(0, _))).count();
+    println!("{cuts} power cuts within {commits} commits, seed {seed}");
+    assert!(commits > 20);
+    cuts
+}
+
+#[test]
+fn power_cuts_during_use_lose_only_the_last_changes() {
+    let cuts: usize = thread::scope(|s| {
+        let workers: Vec<_> =
+            seeds().map(|seed| s.spawn(move || power_cuts_in_use(seed, Duration::from_secs(10)))).collect();
+        workers.into_iter().map(|w| w.join().expect("worker failed")).sum()
+    });
+    assert!(cuts >= 8);
+}
+
 /// Mounts a container file with macOS until dropped.
 struct Mount(PathBuf);
 
