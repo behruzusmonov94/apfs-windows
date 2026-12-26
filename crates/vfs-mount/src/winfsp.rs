@@ -2,6 +2,7 @@
 //! The DLL is loaded at run time so that a missing WinFsp gives a clear message.
 
 use std::{
+    collections::HashSet,
     ffi::{c_void, CStr},
     fs::File,
     io, mem,
@@ -266,6 +267,9 @@ struct State {
     view: View,
     /// The same rights for everyone. macOS owners mean nothing on this machine.
     security: Vec<u8>,
+    /// Addresses of all [`Open`] files. Windows does not close everything before
+    /// the drive goes away, and what is left would keep the disk open.
+    open: Mutex<HashSet<usize>>,
 }
 
 /// A mounted drive; dropping it unmounts.
@@ -305,7 +309,7 @@ impl Mount {
         }
         let params = volume_params(&view);
         let security = security_descriptor(view.writer().is_some())?;
-        let state = Box::new(State { api: Api::load()?, security, view });
+        let state = Box::new(State { api: Api::load()?, security, view, open: Mutex::default() });
         let interface = Box::new(interface());
         let device = wide("WinFsp.Disk");
         let mut raw: Fs = ptr::null_mut();
@@ -352,6 +356,10 @@ impl Drop for Mount {
             (self.state.api.remove_mount_point)(self.fs);
             (self.state.api.stop_dispatcher)(self.fs);
             (self.state.api.delete)(self.fs);
+        }
+        for ctx in self.state.open.lock().unwrap().drain() {
+            // SAFETY: made by `into_context` and not closed; nothing calls back any more.
+            drop(unsafe { Box::from_raw(ctx as *mut Open) });
         }
     }
 }
@@ -799,6 +807,7 @@ unsafe fn return_node(state: &State, node: Node, ctx: *mut *mut c_void, info: *m
     }
     *info = node.info;
     *ctx = Open::into_context(node);
+    state.open.lock().unwrap().insert(*ctx as usize);
 }
 
 /// Marks a file as modified now. `cleanup` does so too, but Windows keeps showing
@@ -820,8 +829,9 @@ unsafe fn current_info(state: &State, ctx: *mut c_void, info: *mut FileInfo) -> 
     Ok(())
 }
 
-unsafe extern "C" fn close(_: Fs, ctx: *mut c_void) {
+unsafe extern "C" fn close(fs: Fs, ctx: *mut c_void) {
     guard(|| {
+        state(fs).open.lock().unwrap().remove(&(ctx as usize));
         drop(Box::from_raw(ctx as *mut Open));
         Ok(())
     });

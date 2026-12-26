@@ -40,6 +40,31 @@ drive, and change it if it is writable. Windows attributes such as "hidden" are
 not stored. Characters that Windows forbids in names, such as `:` and `?`, are
 replaced by characters from the Unicode private-use area.
 
+## Opening disks automatically
+
+With WinFsp installed, run once as Administrator:
+
+```
+apfs auto on
+```
+
+This installs a Windows service. From then on APFS disks appear in Explorer when
+they are plugged in, also after a restart, without a terminal. They open for
+reading only until you allow more for a volume (**experimental, only for disks
+that hold nothing you need**):
+
+```
+apfs auto write NAME           # NAME as `apfs disks` shows it
+apfs auto read-only NAME       # take that back
+apfs auto status               # what it does and did last
+apfs auto off                  # remove the service
+```
+
+Before unplugging, use "Safely Remove Hardware" in the taskbar. If the disk was
+changed on another computer while this one slept, the drive is opened anew
+instead of mixing old and new data. Volumes that share a container with others
+open for reading only.
+
 ## Commands
 
 ```
@@ -78,6 +103,7 @@ macOS (with `sudo`). If a disk has several volumes, choose one with
 | Writing to images from the command line | experimental |
 | Writing to disks from the command line (Windows) | experimental; passed a first test on a USB SSD |
 | Writable Windows drive (WinFsp) | experimental; passed a first test on a USB SSD |
+| Opening disks automatically on Windows | experimental, not yet tried on real hardware |
 | Snapshots, sealed system volumes, Fusion Drives | no |
 
 Internal disks of Macs with a T2 or Apple silicon chip cannot be read on another
@@ -136,7 +162,9 @@ taking turns with macOS on the same volume, with Apple's `fsck_apfs` checking th
 result each time. CI then mounts the same images on Windows, both as files and as an
 attached disk, compares every file again, writes to an
 image and to an attached virtual disk on Windows, from the command line and
-through a writable drive, and checks the results on macOS.
+through a writable drive, and checks the results on macOS. It also plugs a
+virtual disk in and out while the automatic service runs. Sleeping is only
+tested without Windows, by changing an image behind the driver's back.
 
 The driver is written from Apple's published *Apple File System Reference*.
 Please do not copy code from GPL projects such as `apfs-fuse` or `linux-apfs-rw`.
