@@ -34,10 +34,9 @@ use crate::{
     watch::{self, log, Event},
 };
 
-const NAME: &str = "ApfsAuto";
+const NAME: &str = apfs_status::SERVICE;
 const TITLE: &str = "APFS disks";
 const DESCRIPTION: &str = "Opens APFS disks as drives when they are plugged in.";
-const FOLDER: &str = "APFS for Windows";
 /// Tells the service to read its settings again. Services may define codes from 128 on.
 const SETTINGS_CHANGED: u32 = 128;
 
@@ -51,7 +50,7 @@ pub enum Auto {
     Status,
     /// Let a volume be changed too (EXPERIMENTAL: a bug could destroy everything on it)
     Write {
-        /// Name of a volume on a connected disk
+        /// Name or id of a volume on a connected disk
         volume: String,
     },
     /// Take back `write` for a volume
@@ -69,8 +68,8 @@ pub struct Settings {
 
 impl Settings {
     fn installed() -> Result<Self> {
-        let programs = env::var_os("ProgramFiles").ok_or_else(|| Error::unsupported("no ProgramFiles directory"))?;
-        Ok(Self { dir: Path::new(&programs).join(FOLDER) })
+        let dir = apfs_status::folder().ok_or_else(|| Error::unsupported("no ProgramFiles directory"))?;
+        Ok(Self { dir })
     }
 
     fn program(&self) -> PathBuf {
@@ -83,6 +82,15 @@ impl Settings {
 
     fn list(&self) -> PathBuf {
         self.dir.join("writable.txt")
+    }
+
+    /// Tells the tray icon what there is. None: the service does not run.
+    pub fn publish(&self, text: Option<&str>) -> io::Result<()> {
+        let file = self.dir.join(apfs_status::FILE);
+        let Some(text) = text else { return fs::remove_file(file) };
+        let new = self.dir.join("state.new");
+        fs::write(&new, text)?;
+        fs::rename(new, file)
     }
 
     /// Volumes that may be changed: id and the name at the time.
@@ -105,7 +113,7 @@ impl Settings {
     }
 }
 
-fn format_id(uuid: &[u8; 16]) -> String {
+pub fn format_id(uuid: &[u8; 16]) -> String {
     uuid.iter().map(|b| format!("{b:02X}")).collect()
 }
 
@@ -336,7 +344,7 @@ fn allow(wanted: &str, out: &mut dyn Write) -> Result<()> {
         for container in containers {
             let volumes = container.volumes()?;
             let alone = volumes.len() == 1;
-            let same = volumes.into_iter().filter(|v| v.name == wanted);
+            let same = volumes.into_iter().filter(|v| v.name == wanted || format_id(&v.uuid) == wanted);
             found.extend(same.map(|v| (path.clone(), v, alone)));
         }
     }

@@ -11,10 +11,20 @@ disks that hold nothing you need.
 ## Installing on Windows
 
 Run `apfs-windows-setup.exe` (64-bit Windows 10 or 11 on Intel or AMD). It installs
-WinFsp if needed, and a service that opens APFS disks as drives when they are
-plugged in; see [Opening disks automatically](#opening-disks-automatically). CI
-builds it as the artifact `apfs-windows-setup`. It is not signed, so Windows may
-warn about an unknown publisher.
+WinFsp if needed, and from then on APFS disks open as drives when they are plugged
+in. CI builds it as the artifact `apfs-windows-setup`. It is not signed, so Windows
+may warn about an unknown publisher.
+
+An icon next to the clock, perhaps behind the `^` arrow, shows the connected disks:
+grey without one, blue for reading, with an orange dot for writing. Its menu
+
+- opens a disk in Explorer,
+- allows changes on it, or takes that back (**experimental, only for disks that hold
+  nothing you need**; Windows asks for an administrator's permission),
+- ejects it safely before you unplug it,
+- switches between English, Uzbek and Russian.
+
+Hiding the icon does not stop anything. It comes back from the Start menu.
 
 Uninstall it in the Windows settings. WinFsp stays, since other programs may use
 it, and can be uninstalled there too.
@@ -51,9 +61,9 @@ drive, and change it if it is writable. Windows attributes such as "hidden" are
 not stored. Characters that Windows forbids in names, such as `:` and `?`, are
 replaced by characters from the Unicode private-use area.
 
-## Opening disks automatically
+## Opening disks automatically, from a terminal
 
-The installer turns this on. Without it, install WinFsp and run once as
+The installer turns this on and its icon does the same as these commands. Without it, install WinFsp and run once as
 Administrator:
 
 ```
@@ -159,6 +169,8 @@ names with letters newer than the Unicode tables used here.
 - `crates/apfs-core`: the APFS driver
 - `crates/vfs-mount`: shows any `FileSystem` as a Windows drive through WinFsp
 - `crates/apfs-cli`: the `apfs` command and the Windows service
+- `crates/apfs-tray`: the icon next to the clock
+- `crates/apfs-status`: what the service tells the icon
 - `installer`: the Windows installer (Inno Setup)
 
 ## Development
@@ -178,7 +190,8 @@ image and to an attached virtual disk on Windows, from the command line and
 through a writable drive, and checks the results on macOS. It also plugs a
 virtual disk in and out while the automatic service runs. Sleeping is only
 tested without Windows, by changing an image behind the driver's back. The
-installer is tried on a computer without WinFsp: install, update, uninstall.
+installer is tried on a computer without WinFsp, with the icon's commands: install,
+allow changes, eject, update, uninstall.
 
 The driver is written from Apple's published *Apple File System Reference*.
 Please do not copy code from GPL projects such as `apfs-fuse` or `linux-apfs-rw`.

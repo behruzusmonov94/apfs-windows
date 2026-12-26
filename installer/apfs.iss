@@ -1,5 +1,5 @@
-; Installs WinFsp, the program and its service. Built with Inno Setup:
-;   iscc /DVersion=0.1.0 /DApfs=C:\...\apfs.exe /DWinFsp=C:\...\winfsp.msi installer\apfs.iss
+; Installs WinFsp, the programs, the service and the taskbar icon. Built with Inno Setup:
+;   iscc /DVersion=0.1.0 /DPrograms=C:\folder\of\exe\files /DWinFsp=C:\...\winfsp.msi installer\apfs.iss
 
 [Setup]
 AppId={{6E5B1D0C-1C0B-4B0E-9B0F-6A7D3C4E52A1}
@@ -24,25 +24,43 @@ SolidCompression=yes
 ; The service is stopped below, in a way that saves open files.
 CloseApplications=no
 ChangesEnvironment=yes
-UninstallDisplayIcon={app}\apfs.exe
+SetupIconFile=..\crates\apfs-tray\icons\read.ico
+UninstallDisplayIcon={app}\apfs.ico
 OutputDir=..\target
 OutputBaseFilename=apfs-windows-setup
 
 [Messages]
 WelcomeLabel2=After this, APFS disks appear in Explorer when you plug them in.%n%nDisks open for reading only. Changing them is experimental and must be allowed for each disk.%n%nIf it is not there yet, this also installs WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp
-FinishedLabelNoIcons=Plug in an APFS disk, and it appears in Explorer within a few seconds.%n%nIf Windows offers to format the disk, decline: that would erase it.%n%nBefore unplugging, use "Safely Remove Hardware" in the taskbar.%n%nTo allow changes on a disk, open a terminal as Administrator and run:%napfs auto write NAME
+FinishedLabelNoIcons=Plug in an APFS disk, and it opens by itself.%n%nThe new icon next to the clock (perhaps behind the ^ arrow) shows your disks. Click it to open a disk, to allow changes, or to eject the disk before you unplug it.%n%nIf Windows offers to format the disk, decline: that would erase it.
+FinishedLabel=Plug in an APFS disk, and it opens by itself.%n%nThe new icon next to the clock (perhaps behind the ^ arrow) shows your disks. Click it to open a disk, to allow changes, or to eject the disk before you unplug it.%n%nIf Windows offers to format the disk, decline: that would erase it.
 
 [Files]
-Source: "{#Apfs}"; DestDir: "{app}"; DestName: "apfs.exe"; Flags: ignoreversion
+Source: "{#Programs}\apfs.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Programs}\apfs-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\crates\apfs-tray\icons\read.ico"; DestDir: "{app}"; DestName: "apfs.ico"; Flags: ignoreversion
 Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#WinFsp}"; DestName: "winfsp.msi"; Flags: dontcopy
 
+[Icons]
+Name: "{commonprograms}\APFS for Windows"; Filename: "{app}\apfs-tray.exe"; IconFilename: "{app}\apfs.ico"
+
+[Registry]
+; The icon starts with Windows.
+Root: HKLM64; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "APFS for Windows"; ValueData: """{app}\apfs-tray.exe"""; Flags: uninsdeletevalue
+
+[Run]
+; The icon needs no rights, so it gets none.
+Filename: "{app}\apfs-tray.exe"; Parameters: "--welcome"; Flags: nowait runasoriginaluser
+
 [UninstallRun]
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM apfs-tray.exe"; Flags: runhidden; RunOnceId: "Icon"
 Filename: "{app}\apfs.exe"; Parameters: "auto off"; Flags: runhidden; RunOnceId: "Service"
 
 [UninstallDelete]
 Type: files; Name: "{app}\log.txt"
+Type: files; Name: "{app}\state.txt"
+Type: files; Name: "{app}\state.new"
 Type: files; Name: "{app}\writable.txt"
 Type: files; Name: "{app}\writable.new"
 
@@ -78,6 +96,8 @@ begin
       exit;
     end;
   end;
+  { The icon has nothing to save. }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM apfs-tray.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
   { An earlier version may be running. This waits until its disks are saved and
     closed, and fails harmlessly if there is none. }
   Exec(ExpandConstant('{sys}\net.exe'), 'stop ApfsAuto', '', SW_HIDE, ewWaitUntilTerminated, Code);

@@ -71,6 +71,7 @@ name = "apfs-cli"
 version = "0.1.0"
 dependencies = [
  "apfs-core",
+ "apfs-status",
  "clap",
  "vfs-core",
  "vfs-mount",
@@ -87,6 +88,18 @@ dependencies = [
  "sha2",
  "unicode-normalization",
  "vfs-core",
+]
+
+[[package]]
+name = "apfs-status"
+version = "0.1.0"
+
+[[package]]
+name = "apfs-tray"
+version = "0.1.0"
+dependencies = [
+ "apfs-status",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

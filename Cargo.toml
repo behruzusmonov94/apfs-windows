@@ -11,6 +11,7 @@ license = "MIT OR Apache-2.0"
 vfs-core = { path = "crates/vfs-core" }
 apfs-core = { path = "crates/apfs-core" }
 vfs-mount = { path = "crates/vfs-mount" }
+apfs-status = { path = "crates/apfs-status" }
 
 [profile.release]
 lto = "thin"

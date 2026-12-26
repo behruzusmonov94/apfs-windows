@@ -16,7 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use apfs_core::{find_containers, Container};
+use apfs_core::{find_containers, Container, VolumeInfo};
+use apfs_status::{to_text, Access, Problem, Volume};
 use vfs_core::{BlockDevice, Error, FileDevice, Result};
 use windows_sys::Win32::{
     Devices::DeviceAndDriverInstallation::{
@@ -39,7 +40,10 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND},
 };
 
-use crate::{auto::Settings, mount};
+use crate::{
+    auto::{format_id, Settings},
+    mount,
+};
 
 pub enum Event {
     DiskArrived,
@@ -83,6 +87,8 @@ struct Disk {
     /// How often in a row it did not answer.
     failures: u32,
     volumes: Vec<mount::Opened>,
+    /// What the tray icon shows.
+    listed: Vec<Volume>,
     device: Weak<dyn BlockDevice>,
     /// Transactions of the containers when they were opened.
     transactions: Vec<u64>,
@@ -95,6 +101,10 @@ struct Watcher {
     settings: Settings,
     events: Sender<Event>,
     disks: HashMap<String, Disk>,
+    /// Volumes on disks that could not be opened.
+    unopened: Vec<Volume>,
+    /// What the tray icon was told last.
+    published: Option<String>,
     /// Closed because Windows is about to remove them. They must not be opened again meanwhile.
     leaving: HashMap<String, (Instant, Notification)>,
     /// Disks where writing failed; read-only until they are plugged in again.
@@ -116,6 +126,8 @@ pub fn run(settings: Settings, events: Sender<Event>, received: Receiver<Event>)
         settings,
         events,
         disks: HashMap::new(),
+        unopened: Vec::new(),
+        published: None,
         leaving: HashMap::new(),
         distrusted: HashSet::new(),
         said: HashMap::new(),
@@ -125,6 +137,7 @@ pub fn run(settings: Settings, events: Sender<Event>, received: Receiver<Event>)
     };
     w.look_soon();
     loop {
+        w.publish();
         let next = w.looks.iter().min().copied();
         let wait = next.map_or(Duration::from_secs(3600), |t| t.saturating_duration_since(Instant::now()));
         match received.recv_timeout(wait) {
@@ -142,10 +155,48 @@ pub fn run(settings: Settings, events: Sender<Event>, received: Receiver<Event>)
     for (path, disk) in w.disks.drain() {
         close(&path, disk);
     }
+    let _ = w.settings.publish(None);
     Ok(())
 }
 
+/// How a volume is shown when it is not open.
+fn list(path: &str, info: &VolumeInfo, problem: Problem) -> Volume {
+    Volume {
+        id: format_id(&info.uuid),
+        name: info.name.clone(),
+        disk: path.into(),
+        drive: String::new(),
+        access: Access::None,
+        problem: Some(match info {
+            v if v.encrypted => Problem::Encrypted,
+            v if v.sealed => Problem::Unsupported,
+            _ => problem,
+        }),
+    }
+}
+
 impl Watcher {
+    /// Tells the tray icon what changed, if anything did.
+    fn publish(&mut self) {
+        let mut volumes: Vec<_> = self.disks.values().flat_map(|d| &d.listed).chain(&self.unopened).cloned().collect();
+        volumes.sort_by(|a, b| (&a.disk, &a.name).cmp(&(&b.disk, &b.name)));
+        let text = to_text(&volumes);
+        if self.published.as_ref() == Some(&text) {
+            return;
+        }
+        // The icon may be reading the file just now.
+        for _ in 0..10 {
+            match self.settings.publish(Some(&text)) {
+                Ok(()) => {
+                    self.published = Some(text);
+                    return;
+                }
+                Err(_) => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        // Try again after the next event.
+    }
+
     fn handle(&mut self, event: Event) {
         match event {
             Event::DiskArrived => {
@@ -242,6 +293,7 @@ impl Watcher {
         }
         self.leaving.retain(|_, (since, _)| since.elapsed() < PATIENCE);
         self.close_vanished();
+        self.unopened.clear();
         for (path, device) in mount::physical_drives() {
             if self.disks.contains_key(&path) || self.leaving.contains_key(&path) {
                 continue;
@@ -255,13 +307,18 @@ impl Watcher {
                     continue;
                 }
             };
+            let shown = found.iter().filter_map(|c| c.volumes().ok()).flatten().filter(|v| !v.hidden);
+            let unopened: Vec<_> = shown.map(|v| list(&path, &v, Problem::Error)).collect();
             match self.open(&path, found) {
                 Ok(Some(disk)) => {
                     self.said.remove(&path);
                     self.disks.insert(path, disk);
                 }
-                Ok(None) => {}
-                Err(e) => self.say(&path, format!("could not open it: {e}")),
+                Ok(None) => self.unopened.extend(unopened),
+                Err(e) => {
+                    self.unopened.extend(unopened);
+                    self.say(&path, format!("could not open it: {e}"));
+                }
             }
         }
     }
@@ -296,6 +353,7 @@ impl Watcher {
             instance,
             failures: 0,
             volumes: Vec::new(),
+            listed: Vec::new(),
             device: Arc::downgrade(&device),
             transactions: Vec::new(),
             allowed,
@@ -306,7 +364,16 @@ impl Watcher {
             disk.transactions.push(container.transaction());
             let volumes = container.volumes()?;
             let alone = volumes.len() == 1;
-            for info in volumes.into_iter().filter(|v| !v.hidden && !v.encrypted && !v.sealed) {
+            for info in volumes.into_iter().filter(|v| !v.hidden) {
+                if info.encrypted || info.sealed {
+                    disk.listed.push(list(path, &info, Problem::Unsupported));
+                    continue;
+                }
+                let mut problem = if !alone {
+                    Some(Problem::Several)
+                } else {
+                    self.distrusted.contains(path).then_some(Problem::Failed)
+                };
                 let name = info.name.escape_debug().to_string();
                 let mut wanted = write && alone && disk.allowed.contains(&info.uuid);
                 if disk.allowed.contains(&info.uuid) && !wanted {
@@ -323,6 +390,7 @@ impl Watcher {
                         Err(e @ Error::Unsupported(_)) if wanted => {
                             log(&format!("{name}: only for reading, because of: {e}"));
                             wanted = false;
+                            problem = Some(Problem::Unsupported);
                         }
                         other => break other,
                     }
@@ -331,9 +399,18 @@ impl Watcher {
                     Ok(v) => {
                         let access = if wanted { "reading and writing" } else { "reading" };
                         log(&format!("{name}: opened at {} for {access}", v.mount.drive()));
+                        disk.listed.push(Volume {
+                            drive: v.mount.drive().into(),
+                            access: if wanted { Access::Write } else { Access::Read },
+                            problem,
+                            ..list(path, &info, Problem::Error)
+                        });
                         disk.volumes.push(v);
                     }
-                    Err(e) => log(&format!("{name}: {e}")),
+                    Err(e) => {
+                        disk.listed.push(list(path, &info, Problem::Error));
+                        log(&format!("{name}: {e}"));
+                    }
                 }
             }
         }

@@ -97,7 +97,7 @@ jobs:
           target\release\apfs.exe mkdir "\\.\PhysicalDrive$number" /no
           if ($LASTEXITCODE -eq 0) { throw 'wrote to a disk without --real-disk' }
           # Started the way the README says, with apfs.exe in the same folder.
-          Copy-Item target\release\apfs.exe scripts\
+          Copy-Item target\release\apfs.exe, target\release\apfs-tray.exe scripts\
           powershell -ExecutionPolicy Bypass -File scripts\try-disk.ps1 -Disk $number -BigMB 300 -Yes
           if ($LASTEXITCODE -ne 0) { throw 'try-disk.ps1 failed' }
           $refused = $false
@@ -163,6 +163,7 @@ jobs:
           name: apfs-windows
           path: |
             scripts/apfs.exe
+            scripts/apfs-tray.exe
             scripts/try-disk.ps1
 
   # On a fresh computer, where WinFsp is not installed yet.
@@ -189,7 +190,7 @@ jobs:
           $hash = (Get-FileHash winfsp.msi).Hash
           if ($hash -ne '36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19') { throw "wrong checksum: $hash" }
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DVersion=$version" "/DApfs=$PWD\built\apfs.exe" "/DWinFsp=$PWD\winfsp.msi" installer\apfs.iss
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DVersion=$version" "/DPrograms=$PWD\built" "/DWinFsp=$PWD\winfsp.msi" installer\apfs.iss
           Get-FileHash target\apfs-windows-setup.exe
       - name: Install, update and uninstall
         shell: powershell # the version that comes with Windows
@@ -197,8 +198,15 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $dir = (Get-ChildItem images -Directory -Filter 'false-*' | Select-Object -First 1).FullName
           python scripts\make-vhd.py "$dir\test.dmg" installer.vhd
-          .\scripts\check-installer.ps1 -Setup target\apfs-windows-setup.exe -Vhd installer.vhd
+          .\scripts\check-installer.ps1 -Setup target\apfs-windows-setup.exe -Vhd installer.vhd -Pictures pictures
           exit 0
+      # To see what the icon looks like.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures
+          path: pictures
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: apfs-windows-setup

@@ -15,6 +15,7 @@ vfs-core.workspace = true
 clap = { version = "4", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
+apfs-status.workspace = true
 vfs-mount.workspace = true
 windows-sys = { version = "0.59", features = [
     "Win32_Devices_DeviceAndDriverInstallation",

@@ -1,7 +1,8 @@
-# Checks the installer on a computer without WinFsp: install, use, update, uninstall.
-# Usage (as Administrator): check-installer.ps1 -Setup setup.exe -Vhd disk.vhd
+# Checks the installer and the taskbar icon on a computer without WinFsp:
+# install, use, update, uninstall.
+# Usage (as Administrator): check-installer.ps1 -Setup setup.exe -Vhd disk.vhd -Pictures folder
 # The VHD must contain the test image made by make-test-image.sh.
-param([Parameter(Mandatory)] [string] $Setup, [Parameter(Mandatory)] [string] $Vhd)
+param([Parameter(Mandatory)] [string] $Setup, [Parameter(Mandatory)] [string] $Vhd, [string] $Pictures = 'pictures')
 $ErrorActionPreference = 'Stop'
 $Setup = (Resolve-Path $Setup).Path
 $Vhd = (Resolve-Path $Vhd).Path
@@ -26,9 +27,49 @@ function Install {
     if ((Get-Service ApfsAuto).Status -ne 'Running') { throw 'the service does not run' }
 }
 
-function Invoke-Apfs {
-    & "$app\apfs.exe" @args | Write-Host
-    if ($LASTEXITCODE -ne 0) { throw "apfs $args failed" }
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -Namespace Win32 -Name Native -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+public static extern IntPtr FindWindowW(string name, string title);
+[DllImport("user32.dll")]
+public static extern bool PostMessageW(IntPtr window, uint message, IntPtr a, IntPtr b);
+'@
+New-Item $Pictures -ItemType Directory -Force | Out-Null
+
+function Wait-Window($class) {
+    for ($i = 0; $i -lt 60; $i++) {
+        $window = [Win32.Native]::FindWindowW($class, [NullString]::Value)
+        if ($window -ne [IntPtr]::Zero) { return $window }
+        Start-Sleep -Milliseconds 250
+    }
+    throw "no window of class $class"
+}
+
+function Send-Message($window, $message, $a) {
+    if (-not [Win32.Native]::PostMessageW($window, $message, $a, 0)) { throw 'the window did not take a message' }
+}
+
+# Does what a click on a menu entry does; see the numbers in tray.rs.
+function Send-Command($id) { Send-Message (Wait-Window ApfsTray) 0x111 $id }
+
+function Save-Picture($name) {
+    Start-Sleep 1
+    try {
+        $area = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+        $image = [Drawing.Bitmap]::new($area.Width, $area.Height)
+        [Drawing.Graphics]::FromImage($image).CopyFromScreen($area.Location, [Drawing.Point]::Empty, $area.Size)
+        $image.Save("$((Resolve-Path $Pictures).Path)\$name.png")
+    } catch { Write-Host "no picture: $_" }
+}
+
+function Save-Menu($name) {
+    $window = Wait-Window ApfsTray
+    [Windows.Forms.Cursor]::Position = [Drawing.Point]::new(500, 600)
+    Send-Message $window 0x8002 0
+    Wait-Window '#32768' | Out-Null
+    Save-Picture $name
+    Send-Message $window 0x1F 0 # WM_CANCELMODE closes the menu
+    Start-Sleep -Milliseconds 500
 }
 
 # The drive in the last line of the log, once it is open with this access.
@@ -49,10 +90,21 @@ Write-Host '-- install'
 Install
 if (-not (Test-Path $winfsp)) { throw 'WinFsp is missing' }
 Test-RawPath "$path;$app"
+Save-Menu 'menu-no-disk'
 Mount-DiskImage $Vhd | Out-Null
 $drive = Wait-Drive 'reading'
-Invoke-Apfs auto write TestVol
+Save-Picture 'notification'
+Save-Menu 'menu-reading'
+
+Write-Host '-- allow changes with the icon'
+Send-Command 11 # Uzbek
+Save-Menu 'menu-uzbek'
+Send-Command 101
+$dialog = Wait-Window '#32770'
+Save-Picture 'question'
+Send-Message $dialog 0x466 101 # TDM_CLICK_BUTTON, yes
 $drive = Wait-Drive 'reading and writing'
+Save-Menu 'menu-writing'
 
 Write-Host '-- update while a disk is in use'
 [IO.File]::WriteAllText("$drive\before-update.txt", 'kept')
@@ -60,6 +112,24 @@ Install
 $drive = Wait-Drive 'reading and writing'
 if ([IO.File]::ReadAllText("$drive\before-update.txt") -ne 'kept') { throw 'a change was lost' }
 Test-RawPath "$path;$app"
+
+Write-Host '-- forbid changes, allow them again and eject with the icon'
+Start-Sleep 2
+Send-Command 101
+$drive = Wait-Drive 'reading'
+Start-Sleep 2
+Send-Command 101
+Send-Message (Wait-Window '#32770') 0x466 101
+$drive = Wait-Drive 'reading and writing'
+Start-Sleep 2
+Send-Command 102
+for ($i = 0; $i -lt 60 -and (Test-Path "$drive\"); $i++) { Start-Sleep -Milliseconds 250 }
+Save-Picture 'ejected'
+& "$app\apfs.exe" auto status | Write-Host
+if (Test-Path "$drive\") { throw 'the disk was not ejected' }
+Dismount-DiskImage $Vhd | Out-Null
+Mount-DiskImage $Vhd | Out-Null
+$drive = Wait-Drive 'reading and writing'
 
 Write-Host '-- uninstall while a disk is in use'
 $entries = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
@@ -72,6 +142,8 @@ if (Test-Path $app) { Get-ChildItem $app | Write-Host; throw 'files are left' }
 Test-RawPath $path
 if (Get-Service ApfsAuto -ErrorAction SilentlyContinue) { throw 'the service is left' }
 if (Test-Path "$drive\") { throw "$drive is still there" }
+if (Get-Process apfs-tray -ErrorAction SilentlyContinue) { throw 'the icon is still there' }
+if ((Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run').GetValue('APFS for Windows')) { throw 'the icon would still start' }
 if (Get-ItemProperty $entries | Where-Object DisplayName -Like 'APFS for Windows*') { throw 'still listed as installed' }
 if (-not (Test-Path $winfsp)) { throw 'WinFsp is gone, but other programs may need it' }
 Dismount-DiskImage $Vhd | Out-Null
