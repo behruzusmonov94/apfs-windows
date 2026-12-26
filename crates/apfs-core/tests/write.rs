@@ -62,6 +62,20 @@ fn container_file(case_sensitive: bool, name: &str) -> PathBuf {
     path
 }
 
+/// While another test starts a program, that briefly shares the lock of a file
+/// that was just closed here. So one refusal is not final.
+fn open_file(path: &Path) -> FileDevice {
+    let start = Instant::now();
+    loop {
+        match FileDevice::open_image_for_writing(path) {
+            Err(Error::Unsupported(_)) if start.elapsed() < Duration::from_secs(5) => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            other => return other.unwrap(),
+        }
+    }
+}
+
 fn fsck(path: &Path) -> std::result::Result<(), String> {
     let out = Command::new("/sbin/fsck_apfs").args(["-n", "-W"]).arg(path).output().unwrap();
     if out.status.success() {
@@ -259,7 +273,7 @@ fn random_step(rng: &mut Rng, w: &mut Writer, model: &mut Model) {
 fn random_changes(seed: u64, case_sensitive: bool, time: Duration) -> usize {
     let path = container_file(case_sensitive, &format!("random-{seed}"));
     fsck(&path).unwrap();
-    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_image_for_writing(&path).unwrap());
+    let dev: Arc<dyn BlockDevice> = Arc::new(open_file(&path));
     let mut model = model_of(&dev);
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let start = Instant::now();
@@ -295,7 +309,7 @@ fn random_changes_pass_fsck() {
 #[test]
 fn delete_everything_and_refill() {
     let path = container_file(false, "empty");
-    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_image_for_writing(&path).unwrap());
+    let dev: Arc<dyn BlockDevice> = Arc::new(open_file(&path));
     let mut w = writer(&dev);
     let vol = open(dev.clone()).open_volume(0).unwrap();
     fn clear(vol: &Volume, w: &mut Writer, dir: u64) {
@@ -384,8 +398,7 @@ fn power_cuts(seed: u64, time: Duration) -> (usize, usize) {
     while start.elapsed() < time {
         let before = path.with_extension("before");
         fs::copy(&path, &before).unwrap();
-        let recorder =
-            Arc::new(Recorder { inner: FileDevice::open_image_for_writing(&path).unwrap(), log: Mutex::default() });
+        let recorder = Arc::new(Recorder { inner: open_file(&path), log: Mutex::default() });
         let dev: Arc<dyn BlockDevice> = recorder.clone();
         let mut new = old.clone();
         let mut w = writer(&dev);
@@ -400,7 +413,7 @@ fn power_cuts(seed: u64, time: Duration) -> (usize, usize) {
             let cut = if round % 2 == 0 { rng.below(log.len() + 1) } else { log.len() - rng.below(log.len().min(8)) };
             let durable = log[..cut].iter().rposition(|op| matches!(op, Op::Flush)).unwrap_or(0);
             fs::copy(&before, &crashed).unwrap();
-            let dev = FileDevice::open_image_for_writing(&crashed).unwrap();
+            let dev = open_file(&crashed);
             for (i, op) in log[..cut].iter().enumerate() {
                 let Op::Write(offset, data) = op else { continue };
                 if i < durable || rng.below(2) == 0 {
@@ -458,7 +471,7 @@ fn checksums(model: Model) -> BTreeMap<String, Option<u64>> {
 fn power_cuts_in_use(seed: u64, time: Duration) -> usize {
     let path = container_file(false, &format!("power-live-{seed}"));
     let mut rng = Rng(seed.wrapping_mul(0xA076_1D64_78BD_642F));
-    let image = || -> Arc<dyn BlockDevice> { Arc::new(FileDevice::open_image_for_writing(&path).unwrap()) };
+    let image = || -> Arc<dyn BlockDevice> { Arc::new(open_file(&path)) };
     {
         let (_, free) = open(image()).open_volume(0).unwrap().space().unwrap();
         let mut w = writer(&image());
@@ -471,8 +484,7 @@ fn power_cuts_in_use(seed: u64, time: Duration) -> usize {
     fs::copy(&path, &before).unwrap();
     let mut state = checksums(model_of(&image()));
 
-    let recorder =
-        Arc::new(Recorder { inner: FileDevice::open_image_for_writing(&path).unwrap(), log: Mutex::default() });
+    let recorder = Arc::new(Recorder { inner: open_file(&path), log: Mutex::default() });
     let position = || recorder.log.lock().unwrap().len();
     let live = LiveVolume::open(open(recorder.clone()), 0, |e| panic!("{e}")).unwrap();
     let top = live.create(live.root(), "top", true).unwrap();
@@ -554,7 +566,7 @@ fn power_cuts_in_use(seed: u64, time: Duration) -> usize {
         at.extend((0..3).map(|_| flushes[rng.below(flushes.len())]));
         at.sort();
         fs::copy(&before, &base).unwrap();
-        let base_dev = FileDevice::open_image_for_writing(&base).unwrap();
+        let base_dev = open_file(&base);
         let mut done = 0;
         for (round, &cut) in at.iter().enumerate() {
             let durable = log[..cut].iter().rposition(|op| matches!(op, Op::Flush)).unwrap_or(0);
@@ -565,7 +577,7 @@ fn power_cuts_in_use(seed: u64, time: Duration) -> usize {
             }
             done = durable.max(done);
             fs::copy(&base, &crashed).unwrap();
-            let dev = FileDevice::open_image_for_writing(&crashed).unwrap();
+            let dev = open_file(&crashed);
             let keep = rng.below(5);
             for op in &log[done..cut] {
                 let Op::Write(offset, data) = op else { continue };
@@ -657,7 +669,7 @@ impl Drop for Mount {
 /// macOS and this driver take turns changing the same volume.
 fn alternate_with_macos(case_sensitive: bool) {
     let path = container_file(case_sensitive, &format!("turns-{case_sensitive}"));
-    let open_image = || -> Arc<dyn BlockDevice> { Arc::new(FileDevice::open_image_for_writing(&path).unwrap()) };
+    let open_image = || -> Arc<dyn BlockDevice> { Arc::new(open_file(&path)) };
     let mut model = model_of(&open_image());
     let mut rng = Rng(77);
     let mut aliases = Vec::new();
@@ -745,7 +757,7 @@ fn macos_and_driver_take_turns() {
 #[test]
 fn failed_changes_cannot_be_committed() {
     let path = container_file(true, "failed");
-    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_image_for_writing(&path).unwrap());
+    let dev: Arc<dyn BlockDevice> = Arc::new(open_file(&path));
     let before = model_of(&dev);
     // Too large for the disk: refused before anything is changed.
     let mut w = writer(&dev);
@@ -947,7 +959,7 @@ fn live_user(vol: &LiveVolume, seed: u64, time: Duration) -> Model {
 #[test]
 fn live_volume_with_several_users() {
     let path = container_file(false, "live");
-    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_image_for_writing(&path).unwrap());
+    let dev: Arc<dyn BlockDevice> = Arc::new(open_file(&path));
     let mut expected = model_of(&dev);
     let live = LiveVolume::open(open(dev.clone()), 0, |e| panic!("{e}")).unwrap();
     let models = thread::scope(|s| {
@@ -977,7 +989,7 @@ fn live_volume_with_several_users() {
 #[test]
 fn live_volume_survives_a_full_disk() {
     let path = container_file(true, "live-full");
-    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_image_for_writing(&path).unwrap());
+    let dev: Arc<dyn BlockDevice> = Arc::new(open_file(&path));
     let live = LiveVolume::open(open(dev.clone()), 0, |e| panic!("{e}")).unwrap();
     let root = live.root();
     for round in 0..3 {
@@ -1035,7 +1047,7 @@ fn fsck_after_sync(live: &LiveVolume, path: &Path) {
 #[test]
 fn live_volume_replaces_large_files() {
     let path = container_file(false, "live-replace");
-    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_image_for_writing(&path).unwrap());
+    let dev: Arc<dyn BlockDevice> = Arc::new(open_file(&path));
     let before = model_of(&dev);
     let live = LiveVolume::open(open(dev.clone()), 0, |e| panic!("{e}")).unwrap();
     let root = live.root();
@@ -1097,7 +1109,7 @@ fn live_volume_goes_back_when_the_disk_fails() {
     let path = container_file(false, "live-failing");
     // Fails while writing data, or only at the commit in the background.
     for during_commit in [false, true] {
-        let file: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_image_for_writing(&path).unwrap());
+        let file: Arc<dyn BlockDevice> = Arc::new(open_file(&path));
         let dev = Arc::new(Failing { dev: file.clone(), broken: AtomicBool::new(false) });
         let (tell, told) = std::sync::mpsc::channel();
         let live = LiveVolume::open(open(dev.clone()), 0, move |e| tell.send(e.to_string()).unwrap()).unwrap();
@@ -1130,7 +1142,7 @@ fn live_volume_goes_back_when_the_disk_fails() {
 #[test]
 fn live_volume_notices_changes_made_elsewhere() {
     let path = container_file(false, "live-elsewhere");
-    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_image_for_writing(&path).unwrap());
+    let dev: Arc<dyn BlockDevice> = Arc::new(open_file(&path));
     let (tell, told) = std::sync::mpsc::channel();
     let live = LiveVolume::open(open(dev.clone()), 0, move |e| tell.send(e.to_string()).unwrap()).unwrap();
     let root = live.root();
