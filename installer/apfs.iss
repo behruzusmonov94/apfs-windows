@@ -83,6 +83,8 @@ begin
   Exec(ExpandConstant('{sys}\net.exe'), 'stop ApfsAuto', '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
+{ RegWriteStringValue keeps the type of a value that is there already, which
+  matters for a Path with parts such as %SystemRoot%. }
 procedure AddToPath;
 var
   Path, App: String;
@@ -90,7 +92,7 @@ begin
   App := ExpandConstant('{app}');
   if not RegQueryStringValue(HKLM, Environment, 'Path', Path) then exit;
   if Pos(';' + Uppercase(App) + ';', ';' + Uppercase(Path) + ';') > 0 then exit;
-  RegWriteExpandStringValue(HKLM, Environment, 'Path', Path + ';' + App);
+  RegWriteStringValue(HKLM, Environment, 'Path', Path + ';' + App);
 end;
 
 procedure RemoveFromPath;
@@ -103,7 +105,7 @@ begin
   I := Pos(Uppercase(App) + ';', Uppercase(Path) + ';');
   if I = 0 then exit;
   Delete(Path, I, Length(App));
-  RegWriteExpandStringValue(HKLM, Environment, 'Path', Path);
+  RegWriteStringValue(HKLM, Environment, 'Path', Path);
 end;
 
 procedure CurStepChanged(Step: TSetupStep);

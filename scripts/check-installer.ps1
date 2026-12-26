@@ -13,6 +13,13 @@ function Get-RawPath {
     return "$($key.GetValueKind('Path')) $($key.GetValue('Path', '', 'DoNotExpandEnvironmentNames'))"
 }
 
+function Test-RawPath($wanted) {
+    $found = Get-RawPath
+    if ($found -eq $wanted) { return }
+    foreach ($p in $wanted, $found) { Write-Host "$($p.Length) characters: $($p.Substring(0, 40)) ... $($p.Substring($p.Length - 80))" }
+    throw 'Path is not as expected (wanted, found)'
+}
+
 function Install {
     $p = Start-Process $Setup '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=setup.log' -Wait -PassThru
     if ($p.ExitCode -ne 0) { Get-Content setup.log | Write-Host; throw "setup ended with $($p.ExitCode)" }
@@ -41,7 +48,7 @@ $path = Get-RawPath
 Write-Host '-- install'
 Install
 if (-not (Test-Path $winfsp)) { throw 'WinFsp is missing' }
-if ((Get-RawPath) -ne "$path;$app") { throw "unexpected Path: $(Get-RawPath)" }
+Test-RawPath "$path;$app"
 Mount-DiskImage $Vhd | Out-Null
 $drive = Wait-Drive 'reading'
 Invoke-Apfs auto write TestVol
@@ -52,7 +59,7 @@ Write-Host '-- update while a disk is in use'
 Install
 $drive = Wait-Drive 'reading and writing'
 if ([IO.File]::ReadAllText("$drive\before-update.txt") -ne 'kept') { throw 'a change was lost' }
-if ((Get-RawPath) -ne "$path;$app") { throw "unexpected Path: $(Get-RawPath)" }
+Test-RawPath "$path;$app"
 
 Write-Host '-- uninstall while a disk is in use'
 $entries = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
@@ -62,7 +69,7 @@ Start-Process $entry.UninstallString.Trim('"') '/VERYSILENT /SUPPRESSMSGBOXES /N
 # It goes on in a copy of itself.
 for ($i = 0; $i -lt 120 -and ((Test-Path $app) -or (Get-RawPath) -ne $path); $i++) { Start-Sleep -Milliseconds 250 }
 if (Test-Path $app) { Get-ChildItem $app | Write-Host; throw 'files are left' }
-if ((Get-RawPath) -ne $path) { throw "Path was not restored: $(Get-RawPath)" }
+Test-RawPath $path
 if (Get-Service ApfsAuto -ErrorAction SilentlyContinue) { throw 'the service is left' }
 if (Test-Path "$drive\") { throw "$drive is still there" }
 if (Get-ItemProperty $entries | Where-Object DisplayName -Like 'APFS for Windows*') { throw 'still listed as installed' }
