@@ -216,6 +216,9 @@ jobs:
   check-written:
     needs: windows
     runs-on: macos-15-intel # the ARM ones are often unavailable
+    env:
+      # The disks are plain copies; without this macOS guesses the format.
+      RAW: -imagekey diskimage-class=CRawDiskImage
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -224,35 +227,35 @@ jobs:
       - name: Check what Windows wrote
         run: |
           mkdir mnt
-          part=$(hdiutil attach written.dmg -readonly -nomount | awk '/Apple_APFS/ {print $1; exit}')
+          part=$(hdiutil attach $RAW written.dmg -readonly -nomount | awk '/Apple_APFS/ {print $1; exit}')
           /sbin/fsck_apfs -n -W "$part"
           hdiutil detach "$part"
-          hdiutil attach written.dmg -readonly -nobrowse -mountpoint mnt
+          hdiutil attach $RAW written.dmg -readonly -nobrowse -mountpoint mnt
           diff -r crates mnt/from-windows
           test ! -e mnt/many
           test "$(stat -f %z mnt/docs/moved.bin)" = 41943040
       - name: Check the disk that Windows wrote to
         run: |
-          hdiutil attach written-disk.dmg -nobrowse
+          hdiutil attach $RAW written-disk.dmg -nobrowse
           scripts/check-disk.sh /Volumes/Empty
       - name: Check what was written through the drives
         run: |
           mkdir mnt-live mnt-live-disk
           for name in live live-disk; do
-            part=$(hdiutil attach $name.dmg -readonly -nomount | awk '/Apple_APFS/ {print $1; exit}')
+            part=$(hdiutil attach $RAW $name.dmg -readonly -nomount | awk '/Apple_APFS/ {print $1; exit}')
             /sbin/fsck_apfs -n -W "$part"
             hdiutil detach "$part"
-            hdiutil attach $name.dmg -readonly -nobrowse -mountpoint mnt-$name
+            hdiutil attach $RAW $name.dmg -readonly -nobrowse -mountpoint mnt-$name
             (cd mnt-$name && shasum -a 256 --quiet -c "../$name.txt")
             found=$(find mnt-$name/windows -type f ! -name last.txt | wc -l)
             test "$found" -eq "$(grep -vc 'windows/last.txt$' $name.txt)"
           done
       - name: Check the disk that was opened automatically
         run: |
-          part=$(hdiutil attach auto.dmg -readonly -nomount | awk '/Apple_APFS/ {print $1; exit}')
+          part=$(hdiutil attach $RAW auto.dmg -readonly -nomount | awk '/Apple_APFS/ {print $1; exit}')
           /sbin/fsck_apfs -n -W "$part"
           hdiutil detach "$part"
           mkdir mnt-auto
-          hdiutil attach auto.dmg -readonly -nobrowse -mountpoint mnt-auto
+          hdiutil attach $RAW auto.dmg -readonly -nobrowse -mountpoint mnt-auto
           test "$(cat mnt-auto/first.txt mnt-auto/second.txt mnt-auto/third.txt)" = firstsecondthird
           test ! -e mnt-auto/no.txt
