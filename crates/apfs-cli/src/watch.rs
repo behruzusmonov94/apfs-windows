@@ -294,7 +294,12 @@ impl Watcher {
         self.leaving.retain(|_, (since, _)| since.elapsed() < PATIENCE);
         self.close_vanished();
         self.unopened.clear();
+        let mut present = HashSet::new();
         for (path, device) in mount::physical_drives() {
+            // One that was just unplugged may still be there but not answer.
+            if self.disks.contains_key(&path) || device.as_ref().is_ok_and(|d| d.read_at(&mut [0; 4096], 0).is_ok()) {
+                present.insert(path.clone());
+            }
             if self.disks.contains_key(&path) || self.leaving.contains_key(&path) {
                 continue;
             }
@@ -321,6 +326,8 @@ impl Watcher {
                 }
             }
         }
+        // Writing also fails because of unplugging. That says nothing about the disk.
+        self.distrusted.retain(|path| present.contains(path));
     }
 
     fn open(&mut self, path: &str, found: Vec<Container>) -> Result<Option<Disk>> {
