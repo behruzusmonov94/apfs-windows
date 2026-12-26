@@ -39,9 +39,10 @@ public static extern bool PostMessageW(IntPtr window, uint message, IntPtr a, In
 '@
 New-Item $Pictures -ItemType Directory -Force | Out-Null
 
-function Wait-Window($class) {
+# The title matters for dialogs: other programs have some of the same class.
+function Wait-Window($class, $title = [NullString]::Value) {
     for ($i = 0; $i -lt 60; $i++) {
-        $window = [Win32.Native]::FindWindowW($class, [NullString]::Value)
+        $window = [Win32.Native]::FindWindowW($class, $title)
         if ($window -ne [IntPtr]::Zero) { return $window }
         Start-Sleep -Milliseconds 250
     }
@@ -82,7 +83,9 @@ function Wait-Drive($access) {
         if ($last -match "TestVol: opened at (\w:) for $access`$" -and (Test-Path "$($Matches[1])\hello.txt")) { return $Matches[1] }
         Start-Sleep -Milliseconds 250
     }
+    Save-Picture 'failed'
     & "$app\apfs.exe" auto status | Write-Host
+    Get-Process apfs* | Format-Table Id, ProcessName, StartTime | Out-String | Write-Host
     throw "no drive for $access"
 }
 
@@ -90,6 +93,8 @@ if (Test-Path $winfsp) { throw 'WinFsp is already here, so this would not test i
 $path = Get-RawPath
 
 Write-Host '-- install'
+Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System |
+    Format-List EnableLUA, ConsentPromptBehaviorAdmin, PromptOnSecureDesktop | Out-String | Write-Host
 Install
 if (-not (Test-Path $winfsp)) { throw 'WinFsp is missing' }
 Test-RawPath "$path;$app"
@@ -103,7 +108,7 @@ Write-Host '-- allow changes with the icon'
 Send-Command 11 # Uzbek
 Save-Menu 'menu-uzbek'
 Send-Command 101
-$dialog = Wait-Window '#32770'
+$dialog = Wait-Window '#32770' 'APFS for Windows'
 Save-Picture 'question'
 Send-Message $dialog 0x466 101 # TDM_CLICK_BUTTON, yes
 $drive = Wait-Drive 'reading and writing'
@@ -122,7 +127,7 @@ Send-Command 101
 $drive = Wait-Drive 'reading'
 Start-Sleep 2
 Send-Command 101
-Send-Message (Wait-Window '#32770') 0x466 101
+Send-Message (Wait-Window '#32770' 'APFS for Windows') 0x466 101
 $drive = Wait-Drive 'reading and writing'
 Start-Sleep 2
 Send-Command 102
